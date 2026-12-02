@@ -83,6 +83,16 @@ def test_build_shard_metadata_updates_existing_record():
     assert latest_meta.stage_metas[0].split_sizes == (3,)
 
 
+def test_distributed_mega_muon_enables_overlap_and_resets_derived_plans():
+    """A single backend selects the owner pipeline and rebuilding drops parameter identity plans."""
+    param = torch.nn.Parameter(torch.ones(4, 6))
+    optimizer = Muon([param], compute_backend="distributed_mega_muon")
+    assert optimizer.overlap_shard_comm
+    optimizer._distributed_plans[(param,)] = object()
+    optimizer.reset_optimizer_parameters()
+    assert not optimizer._distributed_plans
+
+
 @pytest.mark.parametrize("rank", [0, 1, 2])
 def test_dense_return_routes_row_shards_from_empty_single_and_multiple_owners(rank):
     """One collective returns the expected rows and keeps its source detached from NS scratch."""

@@ -30,6 +30,7 @@ import torch.distributed as dist
 from hyper_parallel.core.optimizer.muon import (
     Muon,
     _supports_hmc_muon,
+    _DistributedMuonRun,
     _ShardBatch,
     _ShardPipelineBuffers,
 )
@@ -653,7 +654,7 @@ class MuonSwapAdapter(StateSwapAdapter):
             return
         # Only the built-in plain update guarantees that NS and parameter writes
         # have no further access to the FP32 momentum slots. Preserve unit order.
-        release_early = (bool(batch) and getattr(self.optimizer, "compute_backend", "native") == "hyper_multicore"
+        release_early = (bool(batch) and getattr(self.optimizer, "compute_backend", "native") in ("hyper_multicore", "distributed_mega_muon")
                          and self.optimizer.momentum_update_fn is None and self.optimizer.zeropower_fn is None
                          and self.optimizer.reshape_fn is None and self.optimizer.ns_transform_fn is None
                          and self.optimizer.post_update_fn is None
@@ -911,6 +912,7 @@ class _MuonCrossPartitionPipeline:
         self._fed = set()
         self._reported = set()
         self._report_completion: Optional[Callable[[int], None]] = None
+        self._distributed = None
         self._candidate = None
         self._active_key = None
         self._active_batch = None
@@ -976,7 +978,20 @@ class _MuonCrossPartitionPipeline:
             unit: MuonSwapUnit,
             batch: _ShardBatch,
     ) -> None:
-        """Append one shard batch, starting overlap when its successor arrives."""
+        """Append one shard batch and keep its executor alive across swap partitions."""
+        if getattr(self.optimizer, "compute_backend", "native") == "distributed_mega_muon":
+            plan = self.optimizer._distributed_shard_plan(batch, key[0])
+            if plan is not None:
+                if self._distributed is None:
+                    self._flush_segment()
+                    self._active_key = key
+                    self._distributed = _DistributedMuonRun(self.optimizer, plan.group, self.broadcaster)
+                self._distributed.submit(batch, plan)
+                # Dispatch has consumed the momentum input into independent HMC buffers.
+                self._complete_operation(owner)
+                return
+        if self._distributed is not None:
+            self._flush_segment()
         if self._candidate is not None:
             candidate_owner, candidate_key, _, candidate_batch = self._candidate
             if candidate_key != key:
@@ -1040,6 +1055,11 @@ class _MuonCrossPartitionPipeline:
 
     def _flush_segment(self) -> None:
         """Finish the current key, retaining Muon's serial single-batch behavior."""
+        if self._distributed is not None:
+            self._distributed.engine.finish()
+            self._distributed = None
+            self._active_key = None
+            return
         if self._candidate is not None:
             owner, _, unit, _ = self._candidate
             self.adapter._run_unit(unit, self.broadcaster)
@@ -1091,6 +1111,9 @@ class _MuonCrossPartitionPipeline:
 
     def abort(self) -> None:
         """Drain submitted device collectives before pipeline scratch is released."""
+        if self._distributed is not None:
+            self._distributed.engine.abort()
+            self._distributed = None
         for device in self._devices:
             getattr(torch, device.type).synchronize(device)
 

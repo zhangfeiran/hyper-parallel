@@ -292,3 +292,9 @@ You can also set `dense_shard_return=True` to send each NPU its local BF16 updat
 This option requires overlap and applies when the shard group covers the full job and all tensors in the batch
 have equal, nonempty contiguous row shards. Other layouts keep their existing return path.
 Both options default to `False` and can be passed in `muon_kwargs` to `get_hyper_optimizer`.
+
+Set `compute_backend="distributed_mega_muon"` to enable HyperMulticore owner-directed dispatch, Newton–Schulz
+on whole owner matrices and shard-directed return in one pipeline. This setting enables communication overlap
+automatically. Equal nonempty single-axis NPU shards use their own process group, including expert groups.
+Uneven and multi-axis layouts use the existing fallback. Packed swap preserves the pipeline across partitions.
+Install an HMC wheel exporting `experimental.DistributedMegaMuon` and `experimental.MuonShardPlan`.
