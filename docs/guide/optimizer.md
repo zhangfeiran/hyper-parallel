@@ -283,3 +283,12 @@ Newton–Schulz for the verified five-round BF16 asym5 shapes in HY106. Other sh
 Plain local matrices can use fused parameter updates. Packed swap can offload momentum while the last unit in a
 callback-free, communication-free batch runs NS. An explicit `zeropower_fn` keeps its existing calling convention.
 Restore the compute backend with the optimizer construction options.
+
+### Sharded update communication
+
+Set `overlap_shard_comm=True` on `Muon` to pipeline the next batch's gather and the previous batch's
+update communication with Newton–Schulz. Packed momentum swap carries the pipeline across its host partitions.
+You can also set `dense_shard_return=True` to send each NPU its local BF16 update with a batched all-to-all.
+This option requires overlap and applies when the shard group covers the full job and all tensors in the batch
+have equal, nonempty contiguous row shards. Other layouts keep their existing return path.
+Both options default to `False` and can be passed in `muon_kwargs` to `get_hyper_optimizer`.

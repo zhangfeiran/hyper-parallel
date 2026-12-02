@@ -329,6 +329,86 @@ def get_or_alloc_buffer(
     return buf
 
 
+@dataclass(frozen=True)
+class DenseShardReturn:
+    """Hold both collective buffers until the caller joins the work on its compute stream."""
+
+    send: torch.Tensor
+    received: torch.Tensor
+    offsets: Tuple[Tuple[int, int], ...]
+
+    def local_updates(self) -> List[torch.Tensor]:
+        """Return the BF16 update slices in the original parameter order."""
+        return [self.received.narrow(0, offset, size) for offset, size in self.offsets]
+
+
+@dataclass(frozen=True)
+class DenseShardReturnPlan:
+    """Sizes for one all-to-all of evenly row-sharded Muon updates."""
+
+    owned_indices: Tuple[int, ...]
+    receive_sizes: Tuple[int, ...]
+    send_size: int
+    offsets: Tuple[Tuple[int, int], ...]
+
+    @classmethod
+    def from_batch(
+            cls, params: Sequence[torch.nn.Parameter], coords: Dict[torch.nn.Parameter, Tuple[int, ...]],
+            metadata: Dict[torch.nn.Parameter, ParamShardMeta], shard_size: int, shard_rank: int,
+    ) -> Optional["DenseShardReturnPlan"]:
+        """Return a plan when every matrix consists of equal contiguous row shards."""
+        if not params:
+            return None
+        by_owner = [[] for _ in range(shard_size)]
+        for index, p in enumerate(params):
+            meta = metadata.get(p)
+            if p.numel() == 0 or meta is None or len(meta.stage_metas) != 1 or len(coords[p]) != 1:
+                return None
+            stage = meta.stage_metas[0]
+            if (stage.shard_size != shard_size or stage.tensor_dim != 0
+                    or len(stage.split_sizes) != shard_size or len(set(stage.split_sizes)) != 1
+                    or stage.split_sizes[0] <= 0
+                    or sum(stage.split_sizes) != p.shape[0]):
+                return None
+            by_owner[coords[p][0]].append((index, p.numel() // shard_size))
+
+        receive_sizes = []
+        offsets = [(0, 0)] * len(params)
+        total = 0
+        for entries in by_owner:
+            size = 0
+            for index, count in entries:
+                offsets[index] = (total + size, count)
+                size += count
+            # Use a small placeholder for empty owners so every HCCL peer participates.
+            receive_sizes.append(size or 256)
+            total += receive_sizes[-1]
+        return cls(tuple(index for index, _ in by_owner[shard_rank]), tuple(receive_sizes),
+                   receive_sizes[shard_rank], tuple(offsets))
+
+    def launch(
+            self, params: Sequence[torch.nn.Parameter], updates: Dict[torch.nn.Parameter, torch.Tensor],
+            pg: dist.ProcessGroup, device: torch.device, cache: Optional[Dict],
+    ) -> Tuple[DenseShardReturn, dist.Work]:
+        """Pack by destination and submit one BF16 all-to-all on the shard group."""
+        shard_size = len(self.receive_sizes)
+        send = get_or_alloc_buffer(cache, ("return_send", device), self.send_size * shard_size,
+                                   torch.bfloat16, device)[:self.send_size * shard_size]
+        pieces = [updates[params[i]].reshape(shard_size, -1) for i in self.owned_indices]
+        if len(pieces) == 1:
+            # The next gather can reuse the NS owner workspace before this collective retires.
+            send.copy_(pieces[0].reshape(-1))
+        elif pieces:
+            torch.cat(pieces, dim=1, out=send.view(shard_size, self.send_size))
+        else:
+            send.zero_()
+        count = sum(self.receive_sizes)
+        received = get_or_alloc_buffer(cache, ("return_recv", device), count, torch.bfloat16, device)[:count]
+        work = dist.all_to_all_single(received, send, list(self.receive_sizes),
+                                      [self.send_size] * shard_size, group=pg, async_op=True)
+        return DenseShardReturn(send, received, self.offsets), work
+
+
 def _early_return_tensors(
         local_tensors: List[torch.Tensor],
         keep_indices: Optional[set],

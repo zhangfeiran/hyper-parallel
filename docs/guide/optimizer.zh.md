@@ -246,3 +246,11 @@ Dao-AILab 的可选 Gram NS 包，安装及完整示例见
 普通的本地矩阵可融合参数写回。启用 packed swap 时，无通信且无自定义回调的批次可在动量更新后开始回传，
 与最后一个单元的正交化重叠。自定义 `zeropower_fn` 保留原有的输入与调用方式。
 后端选择随优化器构造配置恢复。
+
+### 分片更新通信
+
+对 `Muon` 设置 `overlap_shard_comm=True`，可将下一批的 gather、前一批的更新通信与 Newton–Schulz 计算重叠。
+启用 packed 动量交换时，流水线可跨主机动量分区推进。额外设置 `dense_shard_return=True` 后，每批通过一次
+all-to-all 将 BF16 更新发给持有对应本地分片的 NPU。此选项要求开启通信重叠，分片组覆盖全部 rank，且该批
+所有张量都是等长、非空的连续行分片。其他布局使用已有的回传方式。这两个选项均默认关闭，也可通过
+`get_hyper_optimizer` 的 `muon_kwargs` 传入。

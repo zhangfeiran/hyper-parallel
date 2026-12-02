@@ -36,6 +36,8 @@ from hyper_parallel.core.optimizer.sharding_category import (
     build_owner_by_size,
 )
 from hyper_parallel.core.optimizer.muon_shard import (
+    DenseShardReturn,
+    DenseShardReturnPlan,
     _comm_device_for_group,
     _debug_param_shard_metadata,
     build_pad_ns_inputs,
@@ -114,7 +116,7 @@ class _BroadcastShardBatch:
     """Packed updates kept alive until the compute stream joins the broadcasts."""
 
     batch: _ShardBatch
-    packed: _PackedShardUpdates
+    packed: Union[_PackedShardUpdates, DenseShardReturn]
     works: List[dist.Work]
 
 
@@ -129,6 +131,7 @@ _MUON_ADVANCED_DEFAULTS: Dict[str, Any] = {
     "zero_rms_scale_mode": "zero",
     "apply_lr_in_update": False,
     "overlap_shard_comm": False,
+    "dense_shard_return": False,
 }
 
 
@@ -146,6 +149,7 @@ class _MuonAdvancedOptions:
     zero_rms_scale_mode: str
     apply_lr_in_update: bool
     overlap_shard_comm: bool
+    dense_shard_return: bool
 
 
 def _resolve_muon_advanced_options(options: Dict[str, Any]) -> _MuonAdvancedOptions:
@@ -313,6 +317,8 @@ class Muon(BaseDistributedOptimizer):
             reshape_fn: Optional logical-matrix reshape function.
             ns_transform_fn: Optional Newton-Schulz input transformation.
             post_update_fn: Optional callback applied after a parameter update.
+            dense_shard_return: Exchange only the local row updates for eligible world-size
+                NPU shard groups in the overlapping pipeline. Other layouts use broadcast.
             overlap_shard_comm: Overlap Muon computation with shard all-gather
                 and update broadcast on a single CUDA or NPU shard axis.
                 Distribute independent local batches evenly across communication
@@ -334,6 +340,10 @@ class Muon(BaseDistributedOptimizer):
         if compute_backend not in ("native", "hyper_multicore"):
             raise ValueError(f"unsupported Muon compute backend {compute_backend!r}")
         self.compute_backend = compute_backend
+        if not isinstance(advanced.dense_shard_return, bool):
+            raise TypeError("dense_shard_return must be a bool")
+        if advanced.dense_shard_return and not advanced.overlap_shard_comm:
+            raise ValueError("dense_shard_return requires overlap_shard_comm")
         if not isinstance(advanced.overlap_shard_comm, bool):
             raise TypeError("overlap_shard_comm must be a bool")
         if momentum_mode not in ("legacy", "vanilla"):
@@ -379,6 +389,7 @@ class Muon(BaseDistributedOptimizer):
         self.ns_transform_fn = advanced.ns_transform_fn
         self.post_update_fn = advanced.post_update_fn
         self.overlap_shard_comm = advanced.overlap_shard_comm
+        self.dense_shard_return = advanced.dense_shard_return
         self.reset_optimizer_parameters()
 
     def reset_optimizer_parameters(self) -> None:
@@ -388,6 +399,7 @@ class Muon(BaseDistributedOptimizer):
             # Peers are parked until communication rebuild. Shape collectives
             # must run on all workers from rebuild_recovery_state instead.
             self._param_shard_metadata = {}
+            self._dense_return_plans = {}
         else:
             self._build_param_shard_metadata()
         if self.hsdp_replica_count is None:
@@ -713,11 +725,7 @@ class Muon(BaseDistributedOptimizer):
             # Apply has consumed the previous broadcast slot. Pack before the
             # next gather unpacks into the owner slot, which updates may alias.
             with torch.profiler.record_function("muon.pipeline.broadcast"):
-                packed = self._pack_shard_updates(
-                    batch.params, updates, coords, (dist.get_rank(pg),), device, buffers.broadcast,
-                )
-                works = self._launch_shard_axis_broadcasts(packed, pg, 0, ())
-            pending = _BroadcastShardBatch(batch, packed, works)
+                pending = self._launch_pipeline_return(batch, updates, coords, device, buffers.broadcast)
 
         for following in following_batches:
             # Queue gather(i+1) before broadcast(i) on the same process group.
@@ -728,6 +736,25 @@ class Muon(BaseDistributedOptimizer):
         run_local(batch.group_idx)
         self._apply_pipeline_batch(pending, broadcaster)
 
+    def _launch_pipeline_return(self, batch, updates, coords, device, cache) -> _BroadcastShardBatch:
+        """Return NS output using the collective shared by the native and packed-swap pipelines."""
+        pg = batch.assignment.shard_pgs[0]
+        shard_rank = dist.get_rank(pg)
+        if self.dense_shard_return and device.type == "npu" and dist.get_world_size(pg) == dist.get_world_size():
+            key = tuple(batch.params)
+            if key not in self._dense_return_plans:
+                self._dense_return_plans[key] = DenseShardReturnPlan.from_batch(
+                    batch.params, coords, self._param_shard_metadata, dist.get_world_size(pg), shard_rank,
+                )
+            plan = self._dense_return_plans[key]
+            if plan is not None:
+                packed, work = plan.launch(batch.params, updates, pg, device, cache)
+                return _BroadcastShardBatch(batch, packed, [work])
+        packed = self._pack_shard_updates(
+            batch.params, updates, coords, (shard_rank,), device=device, buffer_cache=cache,
+        )
+        return _BroadcastShardBatch(batch, packed, self._launch_shard_axis_broadcasts(packed, pg, 0, ()))
+
     def _apply_pipeline_batch(
             self, pending: _BroadcastShardBatch, broadcaster: AsyncReplicateBroadcaster,
     ) -> None:
@@ -736,7 +763,13 @@ class Muon(BaseDistributedOptimizer):
         with torch.profiler.record_function("muon.pipeline.apply"):
             for work in pending.works:
                 work.wait()
-            self._apply_shard_updates(pending.packed, self.param_groups[batch.group_idx], batch.assignment)
+            group = self.param_groups[batch.group_idx]
+            if isinstance(pending.packed, DenseShardReturn):
+                weights = [to_local_if_dtensor(p.data) for p in batch.params]
+                updates = [v.view(w.shape) for v, w in zip(pending.packed.local_updates(), weights)]
+                self._update_local_shards(weights, updates, group)
+            else:
+                self._apply_shard_updates(pending.packed, group, batch.assignment)
         if batch.last_in_assignment and batch.assignment.is_replicated:
             broadcaster.flush_group(batch.assignment)
 
@@ -1531,8 +1564,6 @@ class Muon(BaseDistributedOptimizer):
             self, packed: _PackedShardUpdates, group: Dict[str, Any], hsdp_assign: HSDPGroupAssignment,
     ) -> None:
         """Apply the local shard of each update after its broadcast completes."""
-        lr = group["lr"]
-        weight_decay = group["weight_decay"]
         all_local_params: List[torch.Tensor] = []
         all_update_shards: List[torch.Tensor] = []
         for pack_buffer, param_offsets in packed.values():
@@ -1551,6 +1582,13 @@ class Muon(BaseDistributedOptimizer):
                     update_to_apply = update_to_apply.to(local_param.device)
                 all_update_shards.append(update_to_apply.view(local_param.shape))
 
+        self._update_local_shards(all_local_params, all_update_shards, group)
+
+    @staticmethod
+    def _update_local_shards(all_local_params, all_update_shards, group) -> None:
+        """Apply one decoupled decay and the already scaled updates to the local parameters."""
+        lr = group["lr"]
+        weight_decay = group["weight_decay"]
         if not all_local_params:
             return
 
@@ -1566,6 +1604,7 @@ class Muon(BaseDistributedOptimizer):
 
     def _build_param_shard_metadata(self) -> None:
         """Build shard metadata once during optimizer init."""
+        self._dense_return_plans: Dict[Tuple[torch.nn.Parameter, ...], Optional[DenseShardReturnPlan]] = {}
         self._param_shard_metadata: Dict[torch.nn.Parameter, ParamShardMeta] = {}
 
         for _, hsdp_groups in self._hsdp_grouping.values():

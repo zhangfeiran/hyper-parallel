@@ -994,7 +994,9 @@ class TestMuonLogicalSchedule(unittest.TestCase):
         """The next partition's gather drives the previous partition's NS."""
         trace = []
         assignment = SimpleNamespace(shard_pgs=(mock.sentinel.shard_group,), is_replicated=False)
-        optimizer = SimpleNamespace(param_groups=[{}])
+        optimizer = object.__new__(Muon)
+        optimizer.param_groups = [{}]
+        optimizer.dense_shard_return = False
 
         def _prepare(batch, buffers, while_gathering):
             del buffers

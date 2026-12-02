@@ -30,7 +30,6 @@ import torch.distributed as dist
 from hyper_parallel.core.optimizer.muon import (
     Muon,
     _supports_hmc_muon,
-    _BroadcastShardBatch,
     _ShardBatch,
     _ShardPipelineBuffers,
 )
@@ -1035,16 +1034,9 @@ class _MuonCrossPartitionPipeline:
             self.optimizer._apply_pipeline_batch(self._pending, self.broadcaster)
 
         with torch.profiler.record_function("muon.pipeline.broadcast"):
-            packed = self.optimizer._pack_shard_updates(
-                batch.params,
-                updates,
-                self._active_coords,
-                (dist.get_rank(pg),),
-                device=self._active_key[0],
-                buffer_cache=self._buffers.broadcast,
+            self._pending = self.optimizer._launch_pipeline_return(
+                batch, updates, self._active_coords, self._active_key[0], self._buffers.broadcast,
             )
-            works = self.optimizer._launch_shard_axis_broadcasts(packed, pg, 0, ())
-        self._pending = _BroadcastShardBatch(batch, packed, works)
 
     def _flush_segment(self) -> None:
         """Finish the current key, retaining Muon's serial single-batch behavior."""

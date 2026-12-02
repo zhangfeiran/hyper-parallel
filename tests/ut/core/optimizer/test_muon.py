@@ -15,6 +15,7 @@
 
 """Unit tests for the Muon optimizer."""
 
+from types import SimpleNamespace
 from typing import Tuple, Union
 from unittest.mock import MagicMock, call, patch
 
@@ -80,6 +81,56 @@ def test_build_shard_metadata_updates_existing_record():
     assert record.shard_meta is latest_meta
     assert first_meta is not latest_meta
     assert latest_meta.stage_metas[0].split_sizes == (3,)
+
+
+@pytest.mark.parametrize("rank", [0, 1, 2])
+def test_dense_return_routes_row_shards_from_empty_single_and_multiple_owners(rank):
+    """One collective returns the expected rows and keeps its source detached from NS scratch."""
+    params = [torch.nn.Parameter(torch.empty(6, n)) for n in (2, 3, 1)]
+    owners = [2, 0, 2]
+    coords = dict(zip(params, ((r,) for r in owners)))
+    stage = SimpleNamespace(shard_size=3, tensor_dim=0, split_sizes=(2, 2, 2))
+    metadata = {p: SimpleNamespace(stage_metas=(stage,)) for p in params}
+    plan = muon_shard.DenseShardReturnPlan.from_batch(params, coords, metadata, 3, rank)
+    values = [torch.arange(p.numel(), dtype=torch.bfloat16).reshape(p.shape) + i * 32
+              for i, p in enumerate(params)]
+    updates = {p: v.clone() for p, v, r in zip(params, values, owners) if r == rank}
+    expected = [v.chunk(3)[rank].reshape(-1) for v in values]
+
+    def exchange(received, send, output_sizes, input_sizes, group, async_op):
+        assert group is process_group and async_op
+        assert output_sizes == [6, 256, 6]
+        assert input_sizes == [output_sizes[rank]] * 3
+        if updates:
+            parts = [u.reshape(3, -1) for u in updates.values()]
+            assert torch.equal(send, torch.cat(parts, dim=1).reshape(-1))
+            for update in updates.values():
+                update.zero_()
+            assert torch.count_nonzero(send)
+        else:
+            assert torch.count_nonzero(send) == 0
+        by_owner = received.split(output_sizes)
+        by_owner[0].copy_(expected[1])
+        by_owner[2].copy_(torch.cat((expected[0], expected[2])))
+        return work
+
+    process_group, work = object(), object()
+    with patch.object(muon_shard.dist, "all_to_all_single", side_effect=exchange) as collective:
+        returned, handle = plan.launch(params, updates, process_group, torch.device("cpu"), {})
+    assert handle is work and collective.call_count == 1
+    assert all(torch.equal(a.view(torch.int16), b.view(torch.int16)) for a, b in zip(returned.local_updates(), expected))
+
+
+@pytest.mark.parametrize("dim,sizes,columns", [
+    (1, (2, 2, 2), 6), (0, (3, 2, 1), 6), (0, (0, 0, 0), 6), (0, (2, 2, 2), 0),
+])
+def test_dense_return_keeps_broadcast_for_other_layouts(dim, sizes, columns):
+    """Preserve the established relay for column, uneven, and empty shards."""
+    p = torch.nn.Parameter(torch.empty(6, columns))
+    stage = SimpleNamespace(shard_size=3, tensor_dim=dim, split_sizes=sizes)
+    assert muon_shard.DenseShardReturnPlan.from_batch(
+        [p], {p: (0,)}, {p: SimpleNamespace(stage_metas=(stage,))}, 3, 0,
+    ) is None
 
 
 def test_compute_batched_ns_updates_accepts_plain_parameter_without_sharding():
