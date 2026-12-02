@@ -34,7 +34,6 @@ import torch
 import torch.distributed as dist
 
 from hyper_parallel.core.optimizer.dtensor_compat import to_local_if_dtensor
-from hyper_parallel.core.utils import communication
 from hyper_parallel.core.optimizer.sharding_category import (
     HSDPCommGroup,
     ParamLayoutSpec,
@@ -137,13 +136,11 @@ def _comm_device_for_group(
 
     With CPU offload the parameter locals live on host while the shard group
     is an accelerator backend (HCCL/NCCL) with no CPU path; the metadata
-    gather must then run on the accelerator. Under logical simulation the
-    group is a fake backend and the simulated accelerator plays that role, so
-    the staging allocations land where a real run puts them.
+    gather must then run on the accelerator.
     """
     if device.type != "cpu" or shard_pg is None:
         return device
-    device_type = communication.comm_device_type(dist.get_backend(shard_pg))
+    device_type = {"hccl": "npu", "nccl": "cuda"}.get(dist.get_backend(shard_pg))
     if device_type is None:
         return device
     return torch.device(device_type, torch.get_device_module(device_type).current_device())

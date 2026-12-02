@@ -1547,6 +1547,8 @@ class Muon(BaseDistributedOptimizer):
 
                 local_param = to_local_if_dtensor(p.data)
                 all_local_params.append(local_param)
+                if update_to_apply.device != local_param.device:
+                    update_to_apply = update_to_apply.to(local_param.device)
                 all_update_shards.append(update_to_apply.view(local_param.shape))
 
         if not all_local_params:

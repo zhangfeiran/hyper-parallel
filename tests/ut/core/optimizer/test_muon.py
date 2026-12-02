@@ -20,8 +20,10 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from hyper_parallel.components.functional import make_gram_newton_schulz
+from hyper_parallel.core.optimizer import muon_shard
 from hyper_parallel.core.optimizer.muon import (
     Muon,
     NSInputTransform,
