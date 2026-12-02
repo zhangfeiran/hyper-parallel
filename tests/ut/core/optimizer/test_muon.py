@@ -342,3 +342,21 @@ def test_muon_rejects_invalid_stored_momentum_mode() -> None:
     with pytest.raises(ValueError, match="momentum_mode"):
         optimizer.step()
     torch.testing.assert_close(parameter, torch.ones_like(parameter), rtol=0, atol=0)
+
+
+def test_hmc_selection_preserves_cpu_updates():
+    """An opt-in HMC backend uses ordinary Muon for unsupported device types."""
+    first = torch.nn.Parameter(torch.arange(24, dtype=torch.float32).reshape(4, 6))
+    second = torch.nn.Parameter(first.detach().clone())
+    expected = Muon([first])
+    selected = Muon([second], compute_backend="hyper_multicore")
+    for sign in (1.0, -1.0, 1.0):
+        first.grad = torch.linspace(-1, 1, 24).reshape_as(first) * sign
+        second.grad = first.grad.clone()
+        expected.step()
+        selected.step()
+        torch.testing.assert_close(first, second, rtol=0, atol=0)
+        torch.testing.assert_close(expected.state[first]["momentum_buffer"], selected.state[second]["momentum_buffer"],
+                                   rtol=0, atol=0)
+    with pytest.raises(ValueError, match="compute backend"):
+        Muon([first], compute_backend="unknown")

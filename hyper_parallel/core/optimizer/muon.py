@@ -19,6 +19,7 @@ import math
 from collections.abc import Callable, Iterable
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import lru_cache
 import logging
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -138,6 +139,23 @@ def _resolve_ns_coefficients(
     raise ValueError(f"ns_variant must be 'legacy', 'asym5', or 'custom', got {ns_variant!r}")
 
 
+_HMC_ASYM5_SHAPES = frozenset({
+    (8, 2816, 4096), (8, 4096, 1408), (16, 4096, 1408), (24, 4096, 1408),
+    (12288, 4096), (4096, 12288), (10944, 4096),
+})
+
+
+@lru_cache(maxsize=16)
+def _supports_hmc_muon(device):
+    """Select the validated Torch-NPU arithmetic and chip for this optimizer path."""
+    if device.type != "npu":
+        return False
+    import torch_npu
+
+    return (torch_npu.__version__ == "2.7.1.post8"
+            and torch.npu.get_device_name(device).lower() == "ascend910_9382")
+
+
 def zeropower_via_newtonschulz5(
         ns_inputs: torch.Tensor,
         steps: int,
@@ -227,6 +245,7 @@ class Muon(BaseDistributedOptimizer):
             ns_variant: str = "asym5",
             hsdp_replica_count: Optional[Union[int, Tuple[int, ...]]] = None,
             momentum_mode: str = "legacy",
+            compute_backend: str = "native",
             **advanced_options: Any,
     ) -> None:
         """Initialize Muon and build parameter-identity runtime caches.
@@ -256,8 +275,15 @@ class Muon(BaseDistributedOptimizer):
             hsdp_replica_count: Optional optimizer-state replica group size.
             momentum_mode: Momentum formula, either "legacy" or "vanilla".
                 Both modes support distinct update and buffer coefficients.
+            compute_backend: "hyper_multicore" uses the optional HMC package for
+                FP32 legacy Nesterov and validated five-round BF16 asym5 shapes
+                on Ascend910_9382 with torch_npu 2.7.1.post8. Defaults to "native".
+                An explicit zeropower_fn retains precedence over built-in NS.
         """
         advanced = _resolve_muon_advanced_options(advanced_options)
+        if compute_backend not in ("native", "hyper_multicore"):
+            raise ValueError(f"unsupported Muon compute backend {compute_backend!r}")
+        self.compute_backend = compute_backend
         if momentum_mode not in ("legacy", "vanilla"):
             raise ValueError(
                 f"momentum_mode must be 'legacy' or 'vanilla', got {momentum_mode!r}"
@@ -568,6 +594,14 @@ class Muon(BaseDistributedOptimizer):
             param_updates = dict(zip(valid_params, custom_updates))
             return param_updates
 
+        if (getattr(self, "compute_backend", "native") == "hyper_multicore"
+                and self._update_muon_momentum_mode == "legacy" and group["nesterov"]
+                and all(g.dtype == b.dtype == torch.float32 and _supports_hmc_muon(g.device)
+                        for g, b in zip(grads, bufs))):
+            from hyper_multicore.experimental import muon_nesterov_step
+
+            return {p: muon_nesterov_step(g, b, momentum1, momentum2) for p, g, b in zip(valid_params, grads, bufs)}
+
         if self._update_muon_momentum_mode == "vanilla":
             # Match vanilla implementation in Muon paper & PyTorch implementation:
             # m_for_update = (1 - momentum1) * grad + momentum1 * m_old
@@ -623,6 +657,8 @@ class Muon(BaseDistributedOptimizer):
             safe_batches = self._split_into_memory_safe_batches(p_list, shard_size=1)
 
             for sub_batch in safe_batches:
+                if self._apply_hmc_local_updates(group, sub_batch, param_to_ns_input):
+                    continue
                 updates_dict = self._compute_batched_ns_updates(
                     sub_batch, param_to_ns_input, group, no_shard=True
                 )
@@ -636,6 +672,34 @@ class Muon(BaseDistributedOptimizer):
                 # pylint: disable=protected-access
                 apply_alpha = 1.0 if group["apply_lr_in_update"] else -lr
                 torch._foreach_add_(local_params, local_updates, alpha=apply_alpha)
+
+    def _apply_hmc_local_updates(self, group, params, ns_inputs) -> bool:
+        """Apply independent plain matrix updates directly from the NS outputs."""
+        if (getattr(self, "compute_backend", "native") != "hyper_multicore"
+                or self.ns_transform_fn is not None or self.reshape_fn is not None
+                or self.zeropower_fn is not None or self.momentum_update_fn is not None):
+            return False
+        weights = [to_local_if_dtensor(p.data) for p in params]
+        inputs = [ns_inputs[p] for p in params]
+        if (not all(w.shape == u.shape and w.dtype == torch.float32 and u.dtype == torch.bfloat16
+                    and (getattr(p, "local_shape", None) is None or tuple(p.local_shape) == tuple(w.shape))
+                    and u.is_contiguous() and (u.ndim == 2 or (u.ndim == 3 and u.size(1) != 1))
+                    and _supports_hmc_muon(w.device) for p, w, u in zip(params, weights, inputs))
+                or len({w.untyped_storage().data_ptr() for w in weights}) != len(weights)):
+            return False
+        from hyper_multicore.experimental import apply_muon_update_
+
+        updates = self._compute_batched_ns_outputs_for_tensors(
+            inputs, group["ns_steps"], group["ns_variant"], group["ns_coefficients"], group["ns_epsilon"]
+        )
+        lr = group["lr"]
+        for weight, update in zip(weights, updates):
+            scale = compute_muon_slice_scale(update, group["matched_adamw_rms"], group["zero_rms_scale_mode"])
+            if group["apply_lr_in_update"]:
+                scale *= -lr
+            apply_muon_update_(weight, update, scale, 1 - lr * group["weight_decay"],
+                               1.0 if group["apply_lr_in_update"] else -lr, update_on_current_stream=True)
+        return True
 
     def _gather_and_compute_shard_updates(
             self,
@@ -905,12 +969,27 @@ class Muon(BaseDistributedOptimizer):
             state["slice_sizes"].append(n_dim)
             state["shapes_info"].append((origin_shape, is_conv))
 
-        merged_input = torch.cat(state["inputs_3d"], dim=0)
+        parts = state["inputs_3d"]
+        if (getattr(self, "compute_backend", "native") == "hyper_multicore" and self.zeropower_fn is None
+                and len(parts) == 1 and parts[0].is_contiguous() and _supports_hmc_muon(parts[0].device)):
+            # Both built-in NS implementations normalize into fresh storage.
+            merged_input = parts[0]
+        else:
+            merged_input = torch.cat(parts, dim=0)
 
         if merged_input.shape[0] == 1:
             merged_input = merged_input.squeeze(0)
 
-        if self.zeropower_fn is None:
+        if self.zeropower_fn is not None:
+            merged_update = self.zeropower_fn(merged_input, steps=ns_steps)
+        elif (getattr(self, "compute_backend", "native") == "hyper_multicore"
+              and ns_variant == "asym5" and ns_steps == 5 and ns_epsilon == 1e-10
+              and merged_input.dtype == torch.bfloat16 and tuple(merged_input.shape) in _HMC_ASYM5_SHAPES
+              and _supports_hmc_muon(merged_input.device)):
+            from hyper_multicore import newton_schulz
+
+            merged_update = newton_schulz(merged_input, coefficients=_NS_ASYM5_COEFFS, epsilon=ns_epsilon)
+        else:
             merged_update = zeropower_via_newtonschulz5(
                 merged_input,
                 steps=ns_steps,
@@ -918,8 +997,6 @@ class Muon(BaseDistributedOptimizer):
                 epsilon=ns_epsilon,
                 ns_coefficients=ns_coefficients,
             )
-        else:
-            merged_update = self.zeropower_fn(merged_input, steps=ns_steps)
 
         if merged_input.dim() == 2:
             merged_update = merged_update.unsqueeze(0)

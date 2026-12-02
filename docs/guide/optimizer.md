@@ -272,3 +272,14 @@ and measure performance after warmup separately from compilation costs. Recreate
 the callback with the same backend and NS settings before loading a checkpoint.
 Optimizer group state restoration does not rebind the callback or restore
 compiled caches.
+
+### HyperMulticore on Ascend910_9382
+
+Set `compute_backend="hyper_multicore"` on `Muon`, or pass
+`muon_kwargs={"compute_backend": "hyper_multicore"}` to `get_hyper_optimizer`. The default is `"native"`.
+Install HyperMulticore with the experimental `muon_nesterov_step` and `apply_muon_update_` operators.
+On Ascend910_9382 with torch_npu 2.7.1.post8, the backend fuses FP32 legacy Nesterov momentum and uses fused
+Newton–Schulz for the verified five-round BF16 asym5 shapes in HY106. Other shapes use native NS.
+Plain local matrices can use fused parameter updates. Packed swap can offload momentum while the last unit in a
+callback-free, communication-free batch runs NS. An explicit `zeropower_fn` keeps its existing calling convention.
+Restore the compute backend with the optimizer construction options.

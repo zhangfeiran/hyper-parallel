@@ -235,3 +235,14 @@ Dao-AILab 的可选 Gram NS 包，安装及完整示例见
 需要针对实际负载验证更新精度和训练收敛，并将预热后性能与首次编译耗时分开测量。
 恢复 checkpoint 前，需要使用相同后端及 NS 配置重建回调。加载优化器参数组不会重新
 绑定回调，也不会恢复编译缓存。
+
+### Ascend910_9382 上的 HyperMulticore 后端
+
+对 `Muon` 设置 `compute_backend="hyper_multicore"`，或向 `get_hyper_optimizer` 传入
+`muon_kwargs={"compute_backend": "hyper_multicore"}`。默认值为 `"native"`。此路径需要安装
+提供 `muon_nesterov_step` 和 `apply_muon_update_` 的 HyperMulticore。
+在 `torch_npu 2.7.1.post8` 的 Ascend910_9382 上，它融合 FP32 legacy Nesterov 动量更新，
+并为 HY106 已验证的五轮 BF16 asym5 矩阵选择融合的 Newton–Schulz。其余形状沿用原生正交化。
+普通的本地矩阵可融合参数写回。启用 packed swap 时，无通信且无自定义回调的批次可在动量更新后开始回传，
+与最后一个单元的正交化重叠。自定义 `zeropower_fn` 保留原有的输入与调用方式。
+后端选择随优化器构造配置恢复。

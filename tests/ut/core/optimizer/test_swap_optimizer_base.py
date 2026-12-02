@@ -681,6 +681,22 @@ class TestSwapRuntimePackedPipeline(unittest.TestCase):
             "end",
         ])
 
+    def test_release_packed_state_before_ns_submits_one_transfer(self):
+        """Early release precedes NS and the ordinary end-of-batch drain does not resubmit."""
+        runtime = self.runtime
+
+        def update(batch, context):
+            runtime.calls.append("momentum")
+            runtime.release_packed_state()
+            self._step(batch, context)
+
+        runtime._run_packed_pipeline(self._batches(1), None, update)
+        chain = "chain:0:None:0"
+        self.assertEqual(runtime.calls.count(chain), 1)
+        self.assertLess(runtime.calls.index("momentum"), runtime.calls.index(chain))
+        self.assertLess(runtime.calls.index(chain), runtime.calls.index("update:moment0"))
+        self.assertEqual(runtime.finished, [0])
+
     def test_single_batch_waits_for_its_own_offload(self):
         """A one-batch packed step drains the batch it just offloaded."""
         runtime = self.runtime

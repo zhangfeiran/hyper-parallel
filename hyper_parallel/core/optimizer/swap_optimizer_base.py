@@ -151,6 +151,7 @@ class PipelineSwapRuntime:
         self._staging_arenas: List[Optional[_StagingArena]] = [None, None]
         self._packed_ready_events: Dict[int, Any] = {}
         self._packed_offload_events: Dict[int, Any] = {}
+        self._pending_packed_transfer = None
         self._packed_tail_event: Optional[Any] = None
         self._packed_device_views: Dict[Any, Any] = {}
         self._packed_slot_bind_hook: Optional[Callable[[SwapSlot], None]] = None
@@ -310,22 +311,30 @@ class PipelineSwapRuntime:
                     self.wait_packed_offload(completed_index)
                     self.finish_packed_offload(completed_index)
                 self.activate_packed_batch(batch_index, staging_index)
-                results.append(step_batch(batch, step_context))
-                self.refresh_swappable_slots(batch)
                 next_index = batch_index + 2
-                self.enqueue_packed_offload_prefetch(
-                    batch_index,
-                    next_index if next_index < len(batches) else None,
-                    staging_index,
+                self._pending_packed_transfer = (
+                    batch, batch_index, next_index if next_index < len(batches) else None, staging_index,
                 )
+                results.append(step_batch(batch, step_context))
+                self.release_packed_state()
             drain_start = max(0, len(batches) - 2)
             for batch_index in range(drain_start, len(batches)):
                 self.wait_packed_offload(batch_index)
                 self.finish_packed_offload(batch_index)
         finally:
+            self._pending_packed_transfer = None
             self.release_packed_step_results(results)
             self.end_packed_step()
         return results
+
+    def release_packed_state(self) -> None:
+        """Submit offload once all updates to this packed state's storage are enqueued."""
+        if self._pending_packed_transfer is None:
+            return
+        batch, current, following, staging = self._pending_packed_transfer
+        self.refresh_swappable_slots(batch)
+        self.enqueue_packed_offload_prefetch(current, following, staging)
+        self._pending_packed_transfer = None
 
     # Both hooks below are dispatched through ``self`` from the packed pipeline
     # above and are overridden per backend, so they stay instance

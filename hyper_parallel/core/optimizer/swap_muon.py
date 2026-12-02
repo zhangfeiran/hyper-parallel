@@ -24,7 +24,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tupl
 
 import torch
 
-from hyper_parallel.core.optimizer.muon import Muon
+from hyper_parallel.core.optimizer.muon import Muon, _supports_hmc_muon
 from hyper_parallel.core.optimizer.optimizer import AsyncReplicateBroadcaster
 from hyper_parallel.core.optimizer.sharding_category import HSDPGroupAssignment
 from hyper_parallel.core.optimizer.swap_optimizer_base import (
@@ -458,16 +458,30 @@ class MuonSwapAdapter(StateSwapAdapter):
         so every slot the batch reads is device-resident here.
         """
         broadcaster = step_context["broadcaster"]
-        for unit in batch:
-            self._run_unit(unit, broadcaster)
+        # Only the built-in plain update guarantees that NS and parameter writes
+        # have no further access to the FP32 momentum slots. Preserve unit order.
+        release_early = (bool(batch) and getattr(self.optimizer, "compute_backend", "native") == "hyper_multicore"
+                         and self.optimizer.momentum_update_fn is None and self.optimizer.zeropower_fn is None
+                         and self.optimizer.reshape_fn is None and self.optimizer.ns_transform_fn is None
+                         and self.optimizer.post_update_fn is None
+                         and all(unit.kind == _NO_COMM and all(_supports_hmc_muon(p.device) for p in unit.params)
+                                 for unit in batch))
+        for index, unit in enumerate(batch):
+            release_state = self.runtime.release_packed_state if release_early and index + 1 == len(batch) else None
+            if release_state is None:
+                self._run_unit(unit, broadcaster)
+            else:
+                self._run_unit(unit, broadcaster, release_state)
 
-    def _run_unit(self, unit: MuonSwapUnit, broadcaster: AsyncReplicateBroadcaster) -> None:
+    def _run_unit(self, unit: MuonSwapUnit, broadcaster: AsyncReplicateBroadcaster, release_state=None) -> None:
         """Run one atomic update unit with the matching Muon method."""
         kind = unit.kind
         if kind not in (_NO_COMM, _HSDP):
             raise ValueError(f"Unknown Muon swap unit kind {kind!r}.")
         group = self.optimizer.param_groups[unit.group_index]
         ns_inputs = self.optimizer._update_muon_momentum(group, unit.params)
+        if release_state is not None:
+            release_state()
         if kind == _NO_COMM:
             self._apply_unshard_update(group, ns_inputs)
         else:
