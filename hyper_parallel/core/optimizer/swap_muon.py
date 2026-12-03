@@ -572,7 +572,7 @@ class MuonSwapAdapter(StateSwapAdapter):
     def _resident_dense_windows(self, batches):
         """Bind the resident schedule to an available packed state."""
         windows = self._resident_dense_window_plan(batches)
-        if not windows or not self.runtime.supports_packed_pipeline(batches):
+        if not windows or not self.runtime.packed_enabled or not self.runtime.supports_delayed_pipeline(batches):
             return {}
         if any(slot.swappable for window in windows.values() for index in window
                for unit in batches[index] for slot in unit.slots):
@@ -1220,9 +1220,13 @@ class _ResidentDenseMuon:
         self.resident = {index for window in windows.values() for index in window}
         self.first_dense = min(self.resident)
         self.last_window = max(windows)
+        self.expert_tail = 6 if len(batches) == 16 and expert.optimizer.distributed_expert_drain else None
         self.completed = set()
 
     def run_window(self, index):
+        if index == self.expert_tail and self.expert._distributed is not None:
+            # Submit ready W13 work while the copy streams feed the tail.
+            self.expert._distributed.engine.finish()
         for partition in self.windows.get(index, ()):
             self.pipeline.consume_batch(partition, self.batches[partition], None, self.completed.add)
         if index == self.last_window:

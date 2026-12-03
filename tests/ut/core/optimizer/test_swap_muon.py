@@ -29,6 +29,7 @@ from hyper_parallel.core.optimizer.swap_muon import (
     MuonSwapAdapter,
     MuonSwapUnit,
     _MuonCrossPartitionPipeline,
+    _ResidentDenseMuon,
     build_muon_swap_adapter,
     swap_muon,
 )
@@ -1087,7 +1088,8 @@ class TestMuonLogicalSchedule(unittest.TestCase):
             _equal_shard_axis=lambda _param, _size: 1,
         )
         adapter = MuonSwapAdapter(optimizer, _swap_config(min_numel=23_068_673), mock.Mock())
-        adapter.runtime.supports_packed_pipeline.return_value = True
+        adapter.runtime.packed_enabled = True
+        adapter.runtime.supports_delayed_pipeline.return_value = True
         batches = []
         for index in range(12):
             if index < 4:
@@ -1114,6 +1116,22 @@ class TestMuonLogicalSchedule(unittest.TestCase):
             batches[3][0].hsdp_assign.owned_params = [torch.empty((8, 4096, 1408), device=device)]
             self.assertEqual(adapter._resident_dense_windows(batches), {})
             self.assertEqual(adapter._resident_dense_windows(split), {})
+
+    def test_resident_schedule_drains_expert_tail_with_its_existing_engine(self):
+        """The configured tail drains once while the expert run remains live."""
+        engine = mock.Mock()
+        experts = SimpleNamespace(
+            adapter=SimpleNamespace(optimizer=mock.Mock()),
+            optimizer=SimpleNamespace(distributed_dense_coalesce=False, distributed_expert_drain=True),
+            broadcaster=mock.Mock(),
+            _distributed=SimpleNamespace(engine=engine),
+        )
+        resident = _ResidentDenseMuon(experts, [[] for _ in range(16)], {0: (10, 11), 2: (12, 13), 4: (14, 15)})
+        resident.run_window(5)
+        resident.run_window(6)
+        resident.run_window(7)
+        engine.finish.assert_called_once_with()
+        self.assertIs(experts._distributed.engine, engine)
 
     def test_resident_dense_coalesces_only_whole_assignments_on_one_group(self):
         """Give every matrix one owner while preserving packed partition boundaries."""

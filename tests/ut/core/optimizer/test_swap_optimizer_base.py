@@ -923,9 +923,10 @@ class TestSwapRuntimePackedPipeline(unittest.TestCase):
             object(),
             _consume,
             lambda _context, complete: complete(2),
+            before_prefetch_wait=lambda index: trace.append(f"before:{index}"),
         )
 
-        self.assertEqual(trace, ["consume:0", "consume:1", "consume:2"])
+        self.assertEqual(trace, ["before:0", "consume:0", "before:1", "consume:1", "before:2", "consume:2"])
         self.assertEqual(runtime._staging_arenas, [None, None])
         self.assertIsNone(runtime.copy_stream)
         self.assertEqual(runtime._packed_batch_plans, [])

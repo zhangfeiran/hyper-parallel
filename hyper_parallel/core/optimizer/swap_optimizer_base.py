@@ -414,6 +414,8 @@ class PipelineSwapRuntime:
 
         if not has_packed_state:
             for batch_index, batch in enumerate(batch_lists):
+                if before_prefetch_wait is not None:
+                    before_prefetch_wait(batch_index)
                 consume_batch(batch_index, batch, step_context, submit_completion)
             finish_pipeline(step_context, submit_completion)
             if next_completion != len(batch_lists):
