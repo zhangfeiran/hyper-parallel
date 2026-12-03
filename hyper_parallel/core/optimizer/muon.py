@@ -169,7 +169,11 @@ class _DistributedMuonRun:
                     scale *= -group["lr"]
                 return [newton_schulz(matrix.contiguous(), coefficients=_NS_ASYM5_COEFFS,
                                       epsilon=group["ns_epsilon"]).mul_(scale) for matrix in matrices]
-            updates = optimizer._compute_shard_updates(dict(zip(owned, matrices)), group, plan.size)
+            if getattr(plan, "contiguous_shards", False):
+                updates = optimizer._compute_shard_updates(dict(zip(owned, matrices)), group, plan.size,
+                                                           return_owner_outputs=True)
+            else:
+                updates = optimizer._compute_shard_updates(dict(zip(owned, matrices)), group, plan.size)
             return [updates[p] for p in owned]
 
         def apply(updates):
@@ -270,6 +274,13 @@ def _balanced_edp2_batch_sizes(shapes, owners, sizes):
             or shapes != (_HMC_W13_SHAPE,) * w13_count + (_HMC_W2_SHAPE,) * w2_count
             or any(left == right for left, right in zip(owners[::2], owners[1::2]))):
         return sizes
+    if not w13_count and max(sizes) == 5:
+        # One extra dispatch shard fills both owners with three B8 tiles each.
+        # Only widen a batch if it eliminates a dispatch/return pair.
+        full, tail = divmod(w2_count, 6)
+        merged = (6,) * full + ((tail,) if tail else ())
+        if len(merged) < len(sizes):
+            return merged
     w13_batches = w13_count // 2
     w2_batches = len(sizes) - w13_batches
     if not 1 <= w2_batches <= w2_count // 2:
@@ -867,7 +878,13 @@ class Muon(BaseDistributedOptimizer):
                 if redistribute:
                     matrix_shapes = [self._shape_to_core_shape(shape) for shape in shapes]
                     owners = balance_shard_compute_owners(shapes, matrix_shapes, owners, size)
-                plan = MuonShardPlan(pg, shapes, owners, axes)
+                if (allow_expert_waves and size == 2 and self.momentum_update_fn is None and self.post_update_fn is None
+                        and all(axis == 1 for axis in axes) and all(p.dtype == torch.float32 for p in batch.params)
+                        and all(shape in (_HMC_W13_SHAPE, _HMC_W2_SHAPE) for shape in shapes)
+                        and hasattr(MuonShardPlan, "contiguous_shards") and _supports_hmc_muon(device)):
+                    plan = MuonShardPlan(pg, shapes, owners, axes, contiguous_shards=True)
+                else:
+                    plan = MuonShardPlan(pg, shapes, owners, axes)
         self._distributed_plans[key] = plan
         return plan
 
@@ -1295,13 +1312,19 @@ class Muon(BaseDistributedOptimizer):
             gathered_inputs: Dict[torch.nn.Parameter, torch.Tensor],
             group: Dict[str, Any],
             shard_size: int,
+            *,
+            return_owner_outputs: bool = False,
     ) -> Dict[torch.nn.Parameter, torch.Tensor]:
         """Use the same NS shape groups for serial and overlapping shard batches."""
         my_updates: Dict[torch.nn.Parameter, torch.Tensor] = {}
         for params in self._group_by_shape(list(gathered_inputs)).values():
             for batch in self._split_into_memory_safe_batches(params, shard_size=shard_size):
-                updates = self._compute_batched_ns_updates(batch, gathered_inputs, group)
-                my_updates.update(updates)
+                if return_owner_outputs:
+                    # The transport can pack fresh NS results directly. No reshape callback is active.
+                    matrices = [gathered_inputs[p] for p in batch]
+                    my_updates.update(zip(batch, self._scaled_ns_outputs(matrices, group)))
+                else:
+                    my_updates.update(self._compute_batched_ns_updates(batch, gathered_inputs, group))
         return my_updates
 
     def _process_shard_params(
@@ -1600,6 +1623,17 @@ class Muon(BaseDistributedOptimizer):
             return self._compute_batched_ns_updates_fast(p_list, ns_inputs, group, no_shard)
         return self._compute_batched_ns_updates_with_transform(p_list, ns_inputs, group, no_shard)
 
+    def _scaled_ns_outputs(self, matrices, group):
+        updates = self._compute_batched_ns_outputs_for_tensors(
+            matrices, group["ns_steps"], group["ns_variant"], group["ns_coefficients"], group["ns_epsilon"]
+        )
+        for update in updates:
+            scale = compute_muon_slice_scale(update, group["matched_adamw_rms"], group["zero_rms_scale_mode"])
+            if group["apply_lr_in_update"]:
+                scale *= -group["lr"]
+            update.mul_(scale)
+        return updates
+
     def _compute_batched_ns_updates_fast(
             self,
             p_list: List[torch.nn.Parameter],
@@ -1625,16 +1659,7 @@ class Muon(BaseDistributedOptimizer):
                     reshaped_input
                 )
         for tensor_list in state["reshape_groups"].values():
-            updates = self._compute_batched_ns_outputs_for_tensors(
-                tensor_list, group["ns_steps"], group["ns_variant"], group["ns_coefficients"], group["ns_epsilon"]
-            )
-            for reshaped_input, update in zip(tensor_list, updates):
-                scale = compute_muon_slice_scale(
-                    update, group["matched_adamw_rms"], zero_rms_scale_mode=group["zero_rms_scale_mode"]
-                )
-                if group["apply_lr_in_update"]:
-                    scale *= -group["lr"]
-                update.mul_(scale)
+            for reshaped_input, update in zip(tensor_list, self._scaled_ns_outputs(tensor_list, group)):
                 reshaped_input.copy_(update.contiguous().view_as(reshaped_input))
 
         for param in p_list:

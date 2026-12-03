@@ -627,12 +627,13 @@ def test_balance_shard_compute_owners_preserves_each_ns_batch():
 
 
 @pytest.mark.parametrize(("w13", "w2", "sizes", "expected"), [
-    (0, 12, (5, 5, 2), (4, 4, 4)),
-    (0, 6, (5, 1), (4, 2)),
+    (0, 12, (5, 5, 2), (6, 6)),
+    (0, 6, (5, 1), (6,)),
     (4, 4, (2, 3, 3), (2, 2, 4)),
     (2, 4, (1, 5), (1, 5)),
     (0, 10, (5, 5), (5, 5)),
     (0, 9, (5, 4), (5, 4)),
+    (0, 16, (5, 5, 5, 1), (6, 6, 4)),
 ])
 def test_edp2_batches_pair_the_existing_owners_within_the_byte_limit(w13, w2, sizes, expected):
     """Exercise full, mixed, partial and capped assignments without moving a parameter."""
@@ -640,6 +641,20 @@ def test_edp2_batches_pair_the_existing_owners_within_the_byte_limit(w13, w2, si
     owners = tuple(index % 2 for index in range(len(shapes)))
     assert _balanced_edp2_batch_sizes(shapes, owners, sizes) == expected
     assert _balanced_edp2_batch_sizes(shapes, (0,) * len(shapes), sizes) == sizes
+
+
+@pytest.mark.parametrize("apply_lr", [False, True])
+def test_contiguous_owner_outputs_match_restored_updates(apply_lr):
+    """Check shape grouping, per-matrix scaling and fresh owner output storage."""
+    params = [torch.nn.Parameter(torch.zeros(2, m, 4)) for m in (3, 5, 3)]
+    optimizer = Muon(params)
+    inputs = {p: torch.arange(p.numel(), dtype=torch.bfloat16).view(p.shape) + k for k, p in enumerate(params)}
+    group = _plain_ns_group(apply_lr_in_update=apply_lr)
+    reference = optimizer._compute_shard_updates({p: t.clone() for p, t in inputs.items()}, group, 2)
+    direct = optimizer._compute_shard_updates(inputs, group, 2, return_owner_outputs=True)
+    for p in params:
+        assert torch.equal(direct[p], reference[p])
+        assert direct[p].untyped_storage().data_ptr() != inputs[p].untyped_storage().data_ptr()
 
 
 def test_muon_distributed_owner_policy_requires_the_distributed_backend():
