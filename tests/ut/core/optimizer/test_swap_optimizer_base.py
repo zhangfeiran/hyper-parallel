@@ -2043,6 +2043,41 @@ class TestSwapRuntimePackedStep(unittest.TestCase):
         finally:
             runtime.end_packed_step()
 
+    def test_split_copies_reuse_third_arena_by_transfer_order(self):
+        """Three narrow arenas reuse each buffer only after its own offload."""
+        runtime = self.runtime
+        slots = [self._prepared_slot(torch.zeros(size)) for size in (256, 512, 1024, 2048)]
+        runtime.prepare_packed_host(slots)
+        batches = [[_unit(slots[0])], [], [_unit(slots[1])], [_unit(slots[2])], [], [_unit(slots[3])]]
+        upload, download, compute = mock.Mock(), mock.Mock(), mock.Mock()
+        runtime._copy_stream = upload
+        runtime._get_copy_stream = lambda: upload
+        runtime.current_stream = lambda: compute
+        runtime.new_stream = lambda: download
+        runtime.stream_context = lambda stream: contextlib.nullcontext()
+        runtime.record_event = mock.Mock(side_effect=lambda _: mock.Mock())
+
+        def consume(index, batch, _, complete):
+            if index == 0:
+                sizes = [arena.raw_buffer.untyped_storage().nbytes() for arena in runtime._staging_arenas]
+                self.assertEqual(sizes, [runtime._align_bytes(size * 4) for size in (2048, 512, 1024)])
+            if batch:
+                batch[0].slots[0].tensor.add_(index + 1)
+            complete(index)
+
+        with mock.patch.object(runtime, "enqueue_packed_prefetch", wraps=runtime.enqueue_packed_prefetch) as prefetch:
+            runtime.run_delayed_packed_pipeline(
+                batches, None, consume, lambda *_: None, split_copies=True, staging_arenas=3,
+            )
+            self.assertEqual([call.args[:2] for call in prefetch.call_args_list], [(0, 0), (2, 1), (3, 2), (5, 0)])
+            joined = prefetch.call_args_list[-1].args[2]
+            joined.wait.assert_called_once_with(upload)
+
+        for slot, expected in zip(slots, (1, 3, 4, 6)):
+            self.assertEqual(slot.state, "host")
+            torch.testing.assert_close(slot.cpu_tensor, torch.full(slot.cpu_tensor.shape, float(expected)))
+        self.assertTrue(all(arena.raw_buffer.untyped_storage().nbytes() == 0 for arena in runtime._staging_arenas))
+
     def test_end_packed_step_releases_arenas_and_step_local_state(self):
         """Teardown shrinks both arenas and clears every per-step mapping."""
         runtime = self.runtime

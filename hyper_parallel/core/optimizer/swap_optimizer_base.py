@@ -347,15 +347,16 @@ class PipelineSwapRuntime:
             *,
             before_prefetch_wait: Optional[Callable[[int], None]] = None,
             split_copies: bool = False,
+            staging_arenas: int = 2,
     ) -> None:
         """Run a packed or zero-transfer pipeline whose compute may outlive one batch.
 
         ``consume_batch`` feeds resident work into a family-specific pipeline and
         invokes its completion callback as soon as a batch's optimizer state is
         no longer needed. Completion must remain in batch order. When state is
-        transferred, it may not lag by more than the two staging arenas and a
-        completed batch is copied out before its same-parity ``n + 2`` batch is
-        copied in. A state-free rank runs the same callbacks without transfers.
+        transferred, it may not lag past staging reuse. A completed batch is
+        copied out before the next resident batch takes its arena. A state-free
+        rank runs the same callbacks without transfers.
 
         Args:
             batches: Logical swap batches in execution order.
@@ -370,11 +371,15 @@ class PipelineSwapRuntime:
                 only in batches that transfer state. Empty batches do not delay
                 submitting the next transfer into a shared arena. Each arena
                 is sized for the largest regions assigned to that arena.
+            staging_arenas: Number of packed staging arenas. Three requires
+                separate copy streams and partitions sized to the memory budget.
 
         Raises:
             RuntimeError: If the completion protocol would reuse live staging
                 state, completes batches out of order, or omits a batch.
         """
+        if staging_arenas != 2 and (staging_arenas != 3 or not split_copies):
+            raise ValueError("packed swap supports two arenas, or three with separate copy streams")
         batch_lists = [list(batch) for batch in batches]
         if not batch_lists:
             return
@@ -420,22 +425,26 @@ class PipelineSwapRuntime:
 
         try:
             self._split_packed_copies = split_copies
+            if len(self._staging_arenas) != staging_arenas:
+                self._staging_arenas = (self._staging_arenas + [None])[:staging_arenas]
             self.begin_packed_step(batch_lists)
             transfer_indices = self._split_packed_transfer_indices() if split_copies else list(range(len(batch_lists)))
             for pos, index in enumerate(transfer_indices):
-                previous_index = transfer_indices[pos - 2] if pos >= 2 else None
-                next_index = transfer_indices[pos + 2] if pos + 2 < len(transfer_indices) else None
-                transfers[index] = (pos % 2, previous_index, next_index)
-            for staging_index, batch_index in enumerate(transfer_indices[:2]):
+                previous_index = transfer_indices[pos - staging_arenas] if pos >= staging_arenas else None
+                next_pos = pos + staging_arenas
+                next_index = transfer_indices[next_pos] if next_pos < len(transfer_indices) else None
+                transfers[index] = (pos % staging_arenas, previous_index, next_index)
+            for staging_index, batch_index in enumerate(transfer_indices[:staging_arenas]):
                 self.enqueue_packed_prefetch(batch_index, staging_index)
 
             for batch_index, batch in enumerate(batch_lists):
                 transfer = transfers.get(batch_index)
                 completed_index = transfer[1] if transfer is not None else None
                 if completed_index is not None and completed_index not in submitted:
+                    limit = "two" if staging_arenas == 2 else "three"
                     raise RuntimeError(
                         "Delayed optimizer pipeline retained a swap batch for more "
-                        "than two staging windows."
+                        f"than {limit} staging windows."
                     )
                 if before_prefetch_wait is not None:
                     before_prefetch_wait(batch_index)
@@ -1167,7 +1176,9 @@ class PipelineSwapRuntime:
         self._packed_batch_plans = [self._build_packed_batch_plan(batch) for batch in batches]
         if self._split_packed_copies:
             transfers = [self._packed_batch_plans[index] for index in self._split_packed_transfer_indices()]
-            layouts = [self._packed_layout(plans) if plans else None for plans in (transfers[::2], transfers[1::2])]
+            capacity = len(self._staging_arenas)
+            layouts = [self._packed_layout(transfers[index::capacity]) if index < len(transfers) else None
+                       for index in range(capacity)]
         else:
             layouts = [self._packed_layout(self._packed_batch_plans)] * 2
 
