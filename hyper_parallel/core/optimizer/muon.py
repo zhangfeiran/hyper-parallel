@@ -40,6 +40,7 @@ from hyper_parallel.core.optimizer.muon_shard import (
     DenseShardReturnPlan,
     _comm_device_for_group,
     _debug_param_shard_metadata,
+    balance_shard_compute_owners,
     build_pad_ns_inputs,
     build_param_shard_metadata_for_group,
     chunk_update_by_layout,
@@ -166,6 +167,7 @@ _MUON_ADVANCED_DEFAULTS: Dict[str, Any] = {
     "apply_lr_in_update": False,
     "overlap_shard_comm": False,
     "dense_shard_return": False,
+    "distributed_owner_policy": "size",
 }
 
 
@@ -184,6 +186,7 @@ class _MuonAdvancedOptions:
     apply_lr_in_update: bool
     overlap_shard_comm: bool
     dense_shard_return: bool
+    distributed_owner_policy: str
 
 
 def _resolve_muon_advanced_options(options: Dict[str, Any]) -> _MuonAdvancedOptions:
@@ -353,6 +356,10 @@ class Muon(BaseDistributedOptimizer):
             post_update_fn: Optional callback applied after a parameter update.
             dense_shard_return: Exchange only the local row updates for eligible world-size
                 NPU shard groups in the overlapping pipeline. Other layouts use broadcast.
+            distributed_owner_policy: "size" uses the original size-based owner assignment.
+                "balanced" reassigns existing NS batches by estimated compute and caps the
+                largest owner's payload at its original size. Only applies to distributed MegaMuon
+                with built-in NS and no model-provided matrix transforms. Use the same policy on all ranks.
             overlap_shard_comm: Overlap Muon computation with shard all-gather
                 and update broadcast on a single CUDA or NPU shard axis.
                 Distribute independent local batches evenly across communication
@@ -376,6 +383,10 @@ class Muon(BaseDistributedOptimizer):
         if compute_backend not in ("native", "hyper_multicore", "distributed_mega_muon"):
             raise ValueError(f"unsupported Muon compute backend {compute_backend!r}")
         self.compute_backend = compute_backend
+        if advanced.distributed_owner_policy not in ("size", "balanced"):
+            raise ValueError("distributed_owner_policy must be 'size' or 'balanced'")
+        if advanced.distributed_owner_policy != "size" and compute_backend != "distributed_mega_muon":
+            raise ValueError("distributed_owner_policy='balanced' requires distributed_mega_muon")
         if not isinstance(advanced.dense_shard_return, bool):
             raise TypeError("dense_shard_return must be a bool")
         if advanced.dense_shard_return and not (advanced.overlap_shard_comm or compute_backend == "distributed_mega_muon"):
@@ -426,6 +437,7 @@ class Muon(BaseDistributedOptimizer):
         self.post_update_fn = advanced.post_update_fn
         self.overlap_shard_comm = advanced.overlap_shard_comm or compute_backend == "distributed_mega_muon"
         self.dense_shard_return = advanced.dense_shard_return
+        self.distributed_owner_policy = advanced.distributed_owner_policy
         self.reset_optimizer_parameters()
 
     def reset_optimizer_parameters(self) -> None:
@@ -709,11 +721,12 @@ class Muon(BaseDistributedOptimizer):
             )
 
     def _distributed_shard_plan(self, batch, device):
-        """Use the assignment's existing group-local compute owners and real shard metadata."""
+        """Route equal shards using the selected deterministic owner assignment."""
         if device.type != "npu":
             return None
         pg = batch.assignment.shard_pgs[0]
-        key = (pg, batch.group_idx, tuple(batch.params))
+        policy = self.distributed_owner_policy
+        key = (pg, batch.group_idx, tuple(batch.params), policy)
         if key in self._distributed_plans:
             return self._distributed_plans[key]
         from hyper_multicore.experimental import MuonShardPlan
@@ -738,7 +751,12 @@ class Muon(BaseDistributedOptimizer):
             indices = {r.param: r.index for r in batch.assignment.owned_records}
             coords = self._shard_compute_coord[batch.group_idx]
             owners = [coords.get(indices[p], (0,))[0] for p in batch.params]
-            plan = MuonShardPlan(pg, [p.shape for p in batch.params], owners, axes)
+            shapes = [tuple(p.shape) for p in batch.params]
+            if (policy == "balanced" and self.reshape_fn is None and self.ns_transform_fn is None
+                    and self.zeropower_fn is None):
+                matrix_shapes = [self._shape_to_core_shape(shape) for shape in shapes]
+                owners = balance_shard_compute_owners(shapes, matrix_shapes, owners, size)
+            plan = MuonShardPlan(pg, shapes, owners, axes)
         self._distributed_plans[key] = plan
         return plan
 

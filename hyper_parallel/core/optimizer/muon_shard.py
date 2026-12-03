@@ -16,6 +16,7 @@
 """Shard function of muon."""
 
 __all__ = [
+    "balance_shard_compute_owners",
     "build_param_shard_metadata_for_group",
     "build_pad_ns_inputs",
     "chunk_update_by_layout",
@@ -40,6 +41,58 @@ from hyper_parallel.core.optimizer.sharding_category import (
     ParamShardMeta,
     ParamShardStageMeta,
 )
+
+
+def balance_shard_compute_owners(
+        shapes: Sequence[Tuple[int, ...]],
+        matrix_shapes: Sequence[Tuple[int, int]],
+        owners: Sequence[int],
+        size: int,
+) -> List[int]:
+    """Balance a batch's NS work without coalescing its existing NS calls.
+
+    Each old owner and matrix shape is an indivisible task. Moving a whole
+    task keeps the input order and the batch size seen by Newton-Schulz. Limit
+    each destination's BF16 payload to the largest original owner's payload.
+    """
+    tasks = {}
+    original_work, original_elements = [0] * size, [0] * size
+    for index, (shape, matrix_shape, owner) in enumerate(zip(shapes, matrix_shapes, owners)):
+        indices, work, elements = tasks.get((owner, matrix_shape), ([], 0, 0))
+        short, long = sorted(matrix_shape)
+        count = math.prod(shape)
+        # Two short-by-long products and one square of the short side dominate the iteration.
+        cost = count * short * (2 * long + short) // long
+        indices.append(index)
+        tasks[owner, matrix_shape] = (indices, work + cost, elements + count)
+        original_work[owner] += cost
+        original_elements[owner] += count
+
+    capacity, longest = max(original_elements), max(original_work)
+    lower_bound = max(max(task[1] for task in tasks.values()), (sum(original_work) + size - 1) // size)
+    if longest == lower_bound and capacity == max(task[2] for task in tasks.values()):
+        return list(owners)
+
+    work_by_rank, elements_by_rank = [0] * size, [0] * size
+    assigned_shapes = [set() for _ in range(size)]
+    by_cost = sorted(tasks.items(), key=lambda item: (-item[1][1], -item[1][2], item[1][0][0]))
+    result = list(owners)
+    for (previous_owner, matrix_shape), (indices, work, elements) in by_cost:
+        eligible = (i for i in range(size)
+                    if elements_by_rank[i] + elements <= capacity and matrix_shape not in assigned_shapes[i])
+        owner = min(eligible, key=lambda i: (work_by_rank[i], elements_by_rank[i], i != previous_owner, i),
+                    default=None)
+        if owner is None:
+            return list(owners)
+        for index in indices:
+            result[index] = owner
+        work_by_rank[owner] += work
+        elements_by_rank[owner] += elements
+        assigned_shapes[owner].add(matrix_shape)
+
+    if (max(work_by_rank), max(elements_by_rank)) < (longest, capacity):
+        return result
+    return list(owners)
 
 logger = logging.getLogger(__name__)
 

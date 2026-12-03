@@ -296,5 +296,10 @@ Both options default to `False` and can be passed in `muon_kwargs` to `get_hyper
 Set `compute_backend="distributed_mega_muon"` to enable HyperMulticore owner-directed dispatch, Newton–Schulz
 on whole owner matrices and shard-directed return in one pipeline. This setting enables communication overlap
 automatically. Equal nonempty single-axis NPU shards use their own process group, including expert groups.
+
+`distributed_owner_policy="balanced"` uses matrix dimensions to estimate each Newton–Schulz batch's cost
+and can move an entire batch to another compute owner. It preserves the existing NS call groups and caps
+the largest owner's BF16 payload at the size-based plan's maximum. Use the same policy on all ranks.
+The default `"size"` and calls with custom NS or matrix transforms use the original owners.
 Uneven and multi-axis layouts use the existing fallback. Packed swap preserves the pipeline across partitions.
 Install an HMC wheel exporting `experimental.DistributedMegaMuon` and `experimental.MuonShardPlan`.

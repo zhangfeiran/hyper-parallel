@@ -611,6 +611,31 @@ def test_muon_rejects_invalid_stored_momentum_mode() -> None:
     torch.testing.assert_close(parameter, torch.ones_like(parameter), rtol=0, atol=0)
 
 
+def test_balance_shard_compute_owners_preserves_each_ns_batch():
+    """Move whole groups of equal core shape and keep the original peak payload."""
+    shapes = [(32, 96), (32, 96), (48, 48), (16, 32), (32, 96)]
+    owners = [0, 0, 0, 1, 2]
+    balanced = muon_shard.balance_shard_compute_owners(shapes, shapes, owners, 4)
+
+    assert balanced[0] == balanced[1]
+    assert balanced[2] != balanced[0]
+    assert balanced[4] != balanced[0]
+    assert max(sum(rows * cols for (rows, cols), dest in zip(shapes, balanced) if dest == rank)
+               for rank in range(4)) <= 2 * 32 * 96 + 48 * 48
+    assert balanced == muon_shard.balance_shard_compute_owners(shapes, shapes, owners, 4)
+
+
+def test_muon_distributed_owner_policy_requires_the_distributed_backend():
+    """Accept the balanced policy only when owner-directed exchange is enabled."""
+    param = torch.nn.Parameter(torch.ones(4, 4))
+    with pytest.raises(ValueError, match="requires distributed_mega_muon"):
+        Muon([param], distributed_owner_policy="balanced")
+    with pytest.raises(ValueError, match="must be"):
+        Muon([param], compute_backend="distributed_mega_muon", distributed_owner_policy="unknown")
+    optimizer = Muon([param], compute_backend="distributed_mega_muon", distributed_owner_policy="balanced")
+    assert optimizer.distributed_owner_policy == "balanced"
+
+
 def test_hmc_selection_preserves_cpu_updates():
     """An opt-in HMC backend uses ordinary Muon for unsupported device types."""
     first = torch.nn.Parameter(torch.arange(24, dtype=torch.float32).reshape(4, 6))

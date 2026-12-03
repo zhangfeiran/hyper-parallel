@@ -256,3 +256,5 @@ all-to-all 将 BF16 更新发给持有对应本地分片的 NPU。此选项要�
 `get_hyper_optimizer` 的 `muon_kwargs` 传入。
 
 设置 `compute_backend="distributed_mega_muon"` 后，HyperMulticore 在同一条流水上预取分片、在 owner 上对完整矩阵执行 NS 并回传本地更新。此设置自动开启通算重叠。分片组中的等长、非空、单轴 NPU 张量可以使用此路径，包括专家分片组。非均匀和多轴布局使用现有路径。packed Swap 可跨分区继续执行同一条流水。所安装的 HMC 需要提供 `experimental.DistributedMegaMuon` 和 `experimental.MuonShardPlan`。
+
+`distributed_owner_policy="balanced"` 按矩阵维度估算每组 NS 调用的成本，允许把整组调用迁移到另一计算 rank。原 NS 分批与顺序保留，每批最大的 BF16 owner 收发负载以原分配为上限。各 rank 使用同一配置。默认 `"size"` 和自定义 NS 或矩阵变换沿用原 owner。
