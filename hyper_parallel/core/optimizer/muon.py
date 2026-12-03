@@ -588,7 +588,7 @@ class Muon(BaseDistributedOptimizer):
             distributed_strided_owner_return: Apply aligned local expert slices in their
                 native layout. Requires distributed_owner_return_same_stream and a matching adapter.
             distributed_direct_momentum: Produce legacy Nesterov BF16 values directly in
-                contiguous expert dispatch buffers on the unpaired HMC owner pipeline.
+                contiguous expert dispatch buffers with a compatible HMC owner pipeline.
             distributed_expert_drain: Complete ready expert returns before the second-to-last
                 W13 prefetch wait in the split A3 packed schedule.
             distributed_paired_exchange: Combine peer dispatch and return for supported two-rank
@@ -634,9 +634,8 @@ class Muon(BaseDistributedOptimizer):
         self.distributed_paired_exchange = advanced.distributed_paired_exchange
         if not isinstance(advanced.distributed_direct_momentum, bool):
             raise TypeError("distributed_direct_momentum must be a bool")
-        if advanced.distributed_direct_momentum and (compute_backend != "distributed_mega_muon"
-                                                     or advanced.distributed_paired_exchange):
-            raise ValueError("distributed_direct_momentum requires unpaired distributed_mega_muon")
+        if advanced.distributed_direct_momentum and compute_backend != "distributed_mega_muon":
+            raise ValueError("distributed_direct_momentum requires distributed_mega_muon")
         self.distributed_direct_momentum = advanced.distributed_direct_momentum
         if not isinstance(advanced.distributed_owner_epilogue, bool):
             raise TypeError("distributed_owner_epilogue must be a bool")
