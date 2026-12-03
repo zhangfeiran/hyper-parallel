@@ -1107,7 +1107,7 @@ class TestMuonLogicalSchedule(unittest.TestCase):
         with mock.patch("hyper_parallel.core.optimizer.swap_muon._supports_hmc_muon", return_value=True), \
                 mock.patch("hyper_parallel.core.optimizer.swap_muon.dist.get_world_size",
                            side_effect=lambda group: 2 if group == expert_group else 32):
-            self.assertEqual(adapter._resident_dense_windows(batches), {0: (6, 7), 2: (8, 9), 5: (10, 11)})
+            self.assertEqual(adapter._resident_dense_windows(batches), {0: (6, 7), 2: (8, 9), 3: (10, 11)})
             batches[3][0].hsdp_assign.owned_params = [torch.empty((8, 4096, 1408), device=device)]
             self.assertEqual(adapter._resident_dense_windows(batches), {})
 

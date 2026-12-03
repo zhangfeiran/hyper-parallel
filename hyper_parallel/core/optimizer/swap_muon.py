@@ -591,9 +591,9 @@ class MuonSwapAdapter(StateSwapAdapter):
                 return {}
         if any(slot.swappable for batch in batches[6:] for unit in batch for slot in unit.slots):
             raise RuntimeError("Resident dense Muon partition unexpectedly contains swappable momentum")
-        # Arena 1 carries the fourth expert partition's D2H into its next
-        # wait point. Queue the final resident work while that transfer runs.
-        return {0: (6, 7), 2: (8, 9), 5: (10, 11)}
+        # Run resident work between the initial prefetch and the first
+        # two arena-reuse waits, while expert state transfers can progress.
+        return {0: (6, 7), 2: (8, 9), 3: (10, 11)}
 
     def _supports_cross_partition_pipeline(
             self,
