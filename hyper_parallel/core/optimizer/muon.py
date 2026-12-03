@@ -287,6 +287,7 @@ _MUON_ADVANCED_DEFAULTS: Dict[str, Any] = {
     "distributed_split_swap_copies": False,
     "distributed_reuse_w13_input": False,
     "distributed_owner_return_same_stream": False,
+    "local_expert_fused_ns": False,
 }
 
 
@@ -316,6 +317,7 @@ class _MuonAdvancedOptions:
     distributed_split_swap_copies: bool
     distributed_reuse_w13_input: bool
     distributed_owner_return_same_stream: bool
+    local_expert_fused_ns: bool
 
 
 def _resolve_muon_advanced_options(options: Dict[str, Any]) -> _MuonAdvancedOptions:
@@ -355,6 +357,7 @@ def _resolve_ns_coefficients(
 _HMC_W13_SHAPE = (8, 2816, 4096)
 _HMC_W13_WAVE_SHAPE = (4, 2816, 4096)
 _HMC_W2_SHAPE = (8, 4096, 1408)
+_HMC_LOCAL_EXPERT_SHAPES = frozenset({_HMC_W13_WAVE_SHAPE, (4, 4096, 1408)})
 _HMC_LARGE_DENSE_SHAPES = frozenset({(12288, 4096), (4096, 12288)})
 _HMC_ASYM5_SHAPES = frozenset({
     _HMC_W13_SHAPE, _HMC_W2_SHAPE, (16, 4096, 1408), (24, 4096, 1408),
@@ -547,6 +550,8 @@ class Muon(BaseDistributedOptimizer):
             distributed_owner_return_same_stream: Avoid allocator stream registration for the
                 local NS results of paired owner exchange. Requires distributed_owner_epilogue
                 and distributed_paired_exchange.
+            local_expert_fused_ns: Apply A3 complete-expert batches using fused NS and
+                writeback. Requires a HyperMulticore backend with support for these batches.
             distributed_paired_exchange: Combine peer dispatch and return for supported two-rank
                 contiguous expert shard plans. Requires a matching HyperMulticore build.
             distributed_owner_policy: "size" uses the original size-based owner assignment.
@@ -578,6 +583,11 @@ class Muon(BaseDistributedOptimizer):
         if compute_backend not in ("native", "hyper_multicore", "distributed_mega_muon"):
             raise ValueError(f"unsupported Muon compute backend {compute_backend!r}")
         self.compute_backend = compute_backend
+        if not isinstance(advanced.local_expert_fused_ns, bool):
+            raise TypeError("local_expert_fused_ns must be a bool")
+        if advanced.local_expert_fused_ns and compute_backend == "native":
+            raise ValueError("local_expert_fused_ns requires a HyperMulticore compute backend")
+        self.local_expert_fused_ns = advanced.local_expert_fused_ns
         if not isinstance(advanced.distributed_paired_exchange, bool):
             raise TypeError("distributed_paired_exchange must be a bool")
         if advanced.distributed_paired_exchange and compute_backend != "distributed_mega_muon":
@@ -1395,7 +1405,13 @@ class Muon(BaseDistributedOptimizer):
 
     def _apply_hmc_local_updates(self, group, params, ns_inputs) -> bool:
         """Apply independent plain matrix updates directly from the NS outputs."""
-        if (getattr(self, "compute_backend", "native") != "hyper_multicore"
+        backend = getattr(self, "compute_backend", "native")
+        local_experts = (
+            getattr(self, "local_expert_fused_ns", False) and backend in ("hyper_multicore", "distributed_mega_muon")
+            and group["ns_variant"] == "asym5" and group["ns_steps"] == 5 and group["ns_epsilon"] == 1e-10
+            and all(tuple(ns_inputs[p].shape) in _HMC_LOCAL_EXPERT_SHAPES for p in params)
+        )
+        if ((backend != "hyper_multicore" and not local_experts)
                 or self.ns_transform_fn is not None or self.reshape_fn is not None
                 or self.zeropower_fn is not None or self.momentum_update_fn is not None):
             return False
@@ -1409,9 +1425,18 @@ class Muon(BaseDistributedOptimizer):
             return False
         from hyper_multicore.experimental import apply_muon_update_
 
-        updates = self._compute_batched_ns_outputs_for_tensors(
-            inputs, group["ns_steps"], group["ns_variant"], group["ns_coefficients"], group["ns_epsilon"]
-        )
+        if local_experts:
+            from hyper_multicore import newton_schulz
+
+            # Built-in momentum has produced independent BF16 input storage.
+            updates = (
+                newton_schulz(value, coefficients=_NS_ASYM5_COEFFS, epsilon=group["ns_epsilon"], reuse_input=True)
+                for value in inputs
+            )
+        else:
+            updates = self._compute_batched_ns_outputs_for_tensors(
+                inputs, group["ns_steps"], group["ns_variant"], group["ns_coefficients"], group["ns_epsilon"]
+            )
         lr = group["lr"]
         for weight, update in zip(weights, updates):
             scale = compute_muon_slice_scale(update, group["matched_adamw_rms"], group["zero_rms_scale_mode"])
