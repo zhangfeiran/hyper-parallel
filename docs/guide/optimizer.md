@@ -303,6 +303,7 @@ the largest owner's BF16 payload at the size-based plan's maximum. Use the same 
 For equal A3 EDP2 expert shards with the built-in optimizer math, the policy can pair existing owners within an assignment.
 A pure W2 batch may grow from five to six parameters to remove exchanges. Each owner still receives at most three W2 matrices.
 With a HyperMulticore version supporting contiguous shards, the owner returns scaled W13/W2 outputs directly in local shard order.
+Set `distributed_paired_exchange=True` with the same value on all ranks to combine peer dispatch and return for contiguous two-rank plans. This option requires the matching HyperMulticore implementation and defaults to `False`.
 The default `"size"` and calls with custom NS or matrix transforms use the original owners.
 With the validated A3 W13 layout, the same policy can send the two four-expert waves of one matrix
 batch to separate ranks when a tail leaves enough compute owners idle. Momentum is still updated once,

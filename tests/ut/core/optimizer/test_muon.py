@@ -684,3 +684,14 @@ def test_hmc_selection_preserves_cpu_updates():
                                    rtol=0, atol=0)
     with pytest.raises(ValueError, match="compute backend"):
         Muon([first], compute_backend="unknown")
+
+
+def test_muon_paired_exchange_requires_the_distributed_backend():
+    """An explicit paired exchange option needs the distributed executor."""
+    param = torch.nn.Parameter(torch.ones(2, 3))
+    with pytest.raises(ValueError, match="requires distributed_mega_muon"):
+        Muon([param], distributed_paired_exchange=True)
+    with pytest.raises(TypeError, match="must be a bool"):
+        Muon([param], compute_backend="distributed_mega_muon", distributed_paired_exchange=1)
+    optimizer = Muon([param], compute_backend="distributed_mega_muon", distributed_paired_exchange=True)
+    assert optimizer.distributed_paired_exchange

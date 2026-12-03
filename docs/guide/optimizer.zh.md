@@ -259,5 +259,6 @@ all-to-all 将 BF16 更新发给持有对应本地分片的 NPU。此选项要�
 
 `distributed_owner_policy="balanced"` 按矩阵维度估算每组 NS 调用的成本，允许把整组调用迁移到另一计算 rank。原 NS 分批与顺序保留，每批最大的 BF16 owner 收发负载以原分配为上限。各 rank 使用同一配置。默认 `"size"` 和自定义 NS 或矩阵变换沿用原 owner。
 A3 EDP2 的等长专家分片使用内置 Muon 数学时，策略还会在同一 assignment 内将既有 owner 配对。纯 W2 可从每批 5 个扩为 6 个以减少收发，每个 owner 最多接收 3 个 W2。配套 HMC 支持连续分片布局时，owner 将缩放后的 W13/W2 更新按本地分片顺序直接返回。
+配套 HMC 支持两 rank 合并收发时，所有 rank 可传入 `distributed_paired_exchange=True`，让连续分片的 dispatch 和 return 共享一次 HCCL 交换。默认关闭。
 
 在已验证的 A3 W13 布局上，若尾批有足够空闲 owner，可把原本顺序执行的两个四专家组分配到不同 rank。优化器仍更新一次动量，并把两组结果写入本地参数互不重叠的切片。

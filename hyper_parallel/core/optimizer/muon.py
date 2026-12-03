@@ -142,7 +142,10 @@ class _DistributedMuonRun:
     def __init__(self, optimizer, group, broadcaster, local_window=None):
         from hyper_multicore.experimental import DistributedMegaMuon
 
-        self.engine = DistributedMegaMuon(group)
+        if optimizer.distributed_paired_exchange:
+            self.engine = DistributedMegaMuon(group, paired_exchange=True)
+        else:
+            self.engine = DistributedMegaMuon(group)
         self.optimizer = optimizer
         self.broadcaster = broadcaster
         self.local_window = local_window
@@ -203,6 +206,7 @@ _MUON_ADVANCED_DEFAULTS: Dict[str, Any] = {
     "overlap_shard_comm": False,
     "dense_shard_return": False,
     "distributed_owner_policy": "size",
+    "distributed_paired_exchange": False,
 }
 
 
@@ -222,6 +226,7 @@ class _MuonAdvancedOptions:
     overlap_shard_comm: bool
     dense_shard_return: bool
     distributed_owner_policy: str
+    distributed_paired_exchange: bool
 
 
 def _resolve_muon_advanced_options(options: Dict[str, Any]) -> _MuonAdvancedOptions:
@@ -430,6 +435,8 @@ class Muon(BaseDistributedOptimizer):
             post_update_fn: Optional callback applied after a parameter update.
             dense_shard_return: Exchange only the local row updates for eligible world-size
                 NPU shard groups in the overlapping pipeline. Other layouts use broadcast.
+            distributed_paired_exchange: Combine peer dispatch and return for supported two-rank
+                contiguous expert shard plans. Requires a matching HyperMulticore build.
             distributed_owner_policy: "size" uses the original size-based owner assignment.
                 "balanced" reassigns existing NS batches by estimated compute and caps the
                 largest owner's payload at its original size. Only applies to distributed MegaMuon
@@ -459,6 +466,11 @@ class Muon(BaseDistributedOptimizer):
         if compute_backend not in ("native", "hyper_multicore", "distributed_mega_muon"):
             raise ValueError(f"unsupported Muon compute backend {compute_backend!r}")
         self.compute_backend = compute_backend
+        if not isinstance(advanced.distributed_paired_exchange, bool):
+            raise TypeError("distributed_paired_exchange must be a bool")
+        if advanced.distributed_paired_exchange and compute_backend != "distributed_mega_muon":
+            raise ValueError("distributed_paired_exchange requires distributed_mega_muon")
+        self.distributed_paired_exchange = advanced.distributed_paired_exchange
         if advanced.distributed_owner_policy not in ("size", "balanced"):
             raise ValueError("distributed_owner_policy must be 'size' or 'balanced'")
         if advanced.distributed_owner_policy != "size" and compute_backend != "distributed_mega_muon":
