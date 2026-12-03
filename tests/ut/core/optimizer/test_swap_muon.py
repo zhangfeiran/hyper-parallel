@@ -1111,6 +1111,29 @@ class TestMuonLogicalSchedule(unittest.TestCase):
             batches[3][0].hsdp_assign.owned_params = [torch.empty((8, 4096, 1408), device=device)]
             self.assertEqual(adapter._resident_dense_windows(batches), {})
 
+    def test_resident_dense_coalesces_only_whole_assignments_on_one_group(self):
+        """Give every matrix one owner while preserving packed partition boundaries."""
+        group = mock.sentinel.dense_group
+        device = torch.device("meta")
+        muon = _muon([torch.nn.Parameter(torch.ones(2, 2))])
+        adapter = mock.Mock(optimizer=muon)
+        adapter._shard_pipeline_key.return_value = (device, (group,), ())
+        assignment = SimpleNamespace(is_replicated=False, shard_pgs=(group,))
+        first = _ShardBatch(0, assignment, [torch.empty((4096, 12288), device=device) for _ in range(11)], True)
+        second = _ShardBatch(0, assignment, [torch.empty((12288, 4096), device=device) for _ in range(11)], True)
+        adapter._iter_shard_batches.side_effect = lambda units: iter(units)
+        pipeline = _MuonCrossPartitionPipeline(adapter, mock.Mock(), coalesce_dense=True)
+        with mock.patch.object(muon, "_equal_shard_axis", return_value=0), \
+                mock.patch("hyper_parallel.core.optimizer.muon._supports_hmc_muon", return_value=True), \
+                mock.patch("hyper_parallel.core.optimizer.muon.dist.get_world_size", return_value=32):
+            [(kind, _, _, merged)] = pipeline._plan_operations(6, [first, second])
+            self.assertEqual(kind, "shard")
+            self.assertEqual([id(p) for p in merged.params], [id(p) for p in first.params + second.params])
+            self.assertEqual(merged.compute_owners, (*range(11), *range(16, 27)))
+            self.assertEqual(len(pipeline._plan_operations(6, [first, first])), 2)
+            assignment.is_replicated = True
+            self.assertEqual(len(pipeline._plan_operations(6, [first, second])), 2)
+
     def test_cross_partition_pipeline_requires_a_delayed_hsdp_boundary(self):
         """Disabled delayed execution and local-work schedules keep the fallback path."""
         param = torch.nn.Parameter(torch.ones(2, 2))

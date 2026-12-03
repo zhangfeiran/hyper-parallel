@@ -937,11 +937,14 @@ class _MuonCrossPartitionPipeline:
             self,
             adapter: MuonSwapAdapter,
             broadcaster: AsyncReplicateBroadcaster,
+            *,
+            coalesce_dense: bool = False,
     ) -> None:
         """Bind the adapter and initialize an empty native pipeline."""
         self.adapter = adapter
         self.optimizer = adapter.optimizer
         self.broadcaster = broadcaster
+        self.coalesce_dense = coalesce_dense
         self._remaining: Dict[int, int] = {}
         self._fed = set()
         self._reported = set()
@@ -1003,6 +1006,12 @@ class _MuonCrossPartitionPipeline:
                 continue
             self._devices.add(key[0])
             operations.extend(("shard", key, unit, shard_batch) for shard_batch in shard_batches)
+        if self.coalesce_dense and len(operations) == 2:
+            first, second = operations
+            if first[0] == second[0] == "shard" and first[1] == second[1]:
+                merged = self.optimizer._coalesce_dense_owner_batches(first[3], second[3], first[1][0])
+                if merged is not None:
+                    return [("shard", first[1], first[2], merged)]
         return operations
 
     def _push_shard(
@@ -1157,7 +1166,9 @@ class _ResidentDenseMuon:
 
     def __init__(self, expert, batches, windows):
         self.expert = expert
-        self.pipeline = _MuonCrossPartitionPipeline(expert.adapter, expert.broadcaster)
+        self.pipeline = _MuonCrossPartitionPipeline(
+            expert.adapter, expert.broadcaster, coalesce_dense=expert.optimizer.distributed_dense_coalesce,
+        )
         self.batches = batches
         self.windows = windows
         self.resident = {index for window in windows.values() for index in window}

@@ -18,7 +18,7 @@
 import math
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
 from itertools import accumulate, chain, groupby
 import logging
@@ -94,6 +94,7 @@ class _ShardBatch:
     assignment: HSDPGroupAssignment
     params: List[torch.nn.Parameter]
     last_in_assignment: bool
+    compute_owners: Tuple[int, ...] = ()
 
 
 _PackedShardUpdates = Dict[
@@ -136,6 +137,18 @@ class _DistributedExpertWavePlan:
         return self.transport.group
 
 
+@dataclass(frozen=True)
+class _DistributedW13Waves:
+    """Use the same transport plan for each consecutive four-expert wave."""
+
+    transport: "MuonShardPlan"
+
+    @property
+    def group(self) -> dist.ProcessGroup:
+        """Return the shard group shared by both waves."""
+        return self.transport.group
+
+
 class _DistributedMuonRun:
     """Bind optimizer math and replica completion to the HMC owner pipeline."""
 
@@ -155,6 +168,10 @@ class _DistributedMuonRun:
         group = optimizer.param_groups[batch.group_idx]
         inputs = optimizer._update_muon_momentum(group, batch.params)
         shards = build_pad_ns_inputs(batch.params, inputs, optimizer._param_shard_metadata, fallback_dtype=torch.bfloat16)
+        if isinstance(plan, _DistributedW13Waves):
+            first_work = partial(self.local_window, batch.group_idx) if self.local_window is not None else None
+            self._submit_w13_waves(batch, plan.transport, shards, group, first_work)
+            return
         split_experts = isinstance(plan, _DistributedExpertWavePlan)
         if split_experts:
             shards = [wave for shard in shards for wave in shard.chunk(2, dim=0)]
@@ -199,6 +216,24 @@ class _DistributedMuonRun:
         first_work = partial(self.local_window, batch.group_idx) if self.local_window is not None else None
         self.engine.submit(plan, shards, compute=compute, apply=apply, during_first_gather=first_work)
 
+    def _submit_w13_waves(self, batch, transport, shards, group, first_work):
+        """Expose each B4 result while preserving one FP32 momentum update per parameter."""
+        # This optional backend is only needed for the supported Ascend layout.
+        from hyper_multicore import newton_schulz
+
+        def compute(matrices):
+            return [newton_schulz(matrix, coefficients=_NS_ASYM5_COEFFS, epsilon=group["ns_epsilon"])
+                    for matrix in matrices]
+
+        weights = [to_local_if_dtensor(param.data) for param in batch.params]
+        for start in range(0, _HMC_W13_SHAPE[0], _HMC_W13_WAVE_SHAPE[0]):
+            wave_size = _HMC_W13_WAVE_SHAPE[0]
+            inputs = [shard.narrow(0, start, wave_size) for shard in shards]
+            destinations = [weight.narrow(0, start, wave_size) for weight in weights]
+            apply = partial(self.optimizer._apply_owner_updates, destinations, shapes=transport.shapes, group=group)
+            self.engine.submit(transport, inputs, compute=compute, apply=apply,
+                               during_first_gather=first_work if start == 0 else None)
+
 
 _MUON_ADVANCED_DEFAULTS: Dict[str, Any] = {
     "ns_coefficients": None,
@@ -216,6 +251,8 @@ _MUON_ADVANCED_DEFAULTS: Dict[str, Any] = {
     "distributed_paired_exchange": False,
     "distributed_owner_epilogue": False,
     "distributed_resident_overlap": False,
+    "distributed_dense_coalesce": False,
+    "distributed_w13_wave_overlap": False,
 }
 
 
@@ -238,6 +275,8 @@ class _MuonAdvancedOptions:
     distributed_paired_exchange: bool
     distributed_owner_epilogue: bool
     distributed_resident_overlap: bool
+    distributed_dense_coalesce: bool
+    distributed_w13_wave_overlap: bool
 
 
 def _resolve_muon_advanced_options(options: Dict[str, Any]) -> _MuonAdvancedOptions:
@@ -275,7 +314,9 @@ def _resolve_ns_coefficients(
 
 
 _HMC_W13_SHAPE = (8, 2816, 4096)
+_HMC_W13_WAVE_SHAPE = (4, 2816, 4096)
 _HMC_W2_SHAPE = (8, 4096, 1408)
+_HMC_LARGE_DENSE_SHAPES = frozenset({(12288, 4096), (4096, 12288)})
 _HMC_ASYM5_SHAPES = frozenset({
     _HMC_W13_SHAPE, _HMC_W2_SHAPE, (16, 4096, 1408), (24, 4096, 1408),
     (12288, 4096), (4096, 12288), (10944, 4096),
@@ -452,6 +493,10 @@ class Muon(BaseDistributedOptimizer):
             distributed_owner_epilogue: Fuse update scaling and parameter writeback for contiguous owner returns.
             distributed_resident_overlap: Schedule independent resident dense owner work during expert state transfers
                 for the supported A3 packed geometry.
+            distributed_dense_coalesce: Combine adjacent large dense batches in the same resident partition.
+                Requires distributed_resident_overlap and the supported A3 FSDP32 geometry.
+            distributed_w13_wave_overlap: Dispatch and return W13 in four-expert waves for eligible
+                A3 EDP2 owner batches. Requires distributed_owner_epilogue.
             distributed_paired_exchange: Combine peer dispatch and return for supported two-rank
                 contiguous expert shard plans. Requires a matching HyperMulticore build.
             distributed_owner_policy: "size" uses the original size-based owner assignment.
@@ -498,6 +543,14 @@ class Muon(BaseDistributedOptimizer):
         if advanced.distributed_resident_overlap and compute_backend != "distributed_mega_muon":
             raise ValueError("distributed_resident_overlap requires distributed_mega_muon")
         self.distributed_resident_overlap = advanced.distributed_resident_overlap
+        for option, dependency in (("distributed_dense_coalesce", "distributed_resident_overlap"),
+                                   ("distributed_w13_wave_overlap", "distributed_owner_epilogue")):
+            value = getattr(advanced, option)
+            if not isinstance(value, bool):
+                raise TypeError(f"{option} must be a bool")
+            if value and not getattr(advanced, dependency):
+                raise ValueError(f"{option} requires {dependency}")
+            setattr(self, option, value)
         if advanced.distributed_owner_policy not in ("size", "balanced"):
             raise ValueError("distributed_owner_policy must be 'size' or 'balanced'")
         if advanced.distributed_owner_policy != "size" and compute_backend != "distributed_mega_muon":
@@ -879,6 +932,28 @@ class Muon(BaseDistributedOptimizer):
             return None
         return dim
 
+    def _coalesce_dense_owner_batches(self, first, second, device):
+        """Give each large resident matrix a distinct FSDP32 compute owner."""
+        assignment = first.assignment
+        if (first.group_idx != second.group_idx or not first.last_in_assignment or not second.last_in_assignment
+                or assignment.is_replicated or second.assignment.is_replicated
+                or assignment.shard_pgs != second.assignment.shard_pgs or len(assignment.shard_pgs) != 1
+                or len(first.params) != 11 or len(second.params) != 11
+                or dist.get_world_size(assignment.shard_pgs[0]) != 32 or not _supports_hmc_muon(device)):
+            return None
+        group = self.param_groups[first.group_idx]
+        if group["ns_variant"] != "asym5" or group["ns_steps"] != 5 or group["ns_epsilon"] != 1e-10:
+            return None
+        params = first.params + second.params
+        if (len({id(param) for param in params}) != len(params)
+                or any(tuple(param.shape) not in _HMC_LARGE_DENSE_SHAPES or param.dtype != torch.float32
+                       or self._equal_shard_axis(param, 32) is None for param in params)):
+            return None
+        # The logical group is host-major on the supported HY106 layout.
+        # Retain one matrix per owner so no rank receives a bigger full matrix buffer.
+        owners = (*range(11), *range(16, 27))
+        return replace(first, params=params, compute_owners=owners)
+
     def _distributed_shard_plan(self, batch, device):
         """Route equal shards using the selected deterministic owner assignment."""
         if device.type != "npu":
@@ -890,7 +965,9 @@ class Muon(BaseDistributedOptimizer):
                         and self.zeropower_fn is None)
         allow_expert_waves = (redistribute and group["ns_variant"] == "asym5" and group["ns_steps"] == 5
                               and group["ns_epsilon"] == 1e-10)
-        key = (pg, batch.group_idx, tuple(batch.params), policy, allow_expert_waves)
+        overlap_w13 = (allow_expert_waves and self.distributed_w13_wave_overlap and self.distributed_owner_epilogue
+                       and not batch.assignment.is_replicated)
+        key = (pg, batch.group_idx, tuple(batch.params), policy, allow_expert_waves, batch.compute_owners, overlap_w13)
         if key in self._distributed_plans:
             return self._distributed_plans[key]
         from hyper_multicore.experimental import MuonShardPlan
@@ -899,18 +976,28 @@ class Muon(BaseDistributedOptimizer):
         axes = [self._equal_shard_axis(param, size) for param in batch.params]
         plan = None
         if axes and None not in axes:
+            shapes = [tuple(p.shape) for p in batch.params]
+            if batch.compute_owners:
+                plan = MuonShardPlan(pg, shapes, batch.compute_owners, axes)
+                self._distributed_plans[key] = plan
+                return plan
             indices = {r.param: r.index for r in batch.assignment.owned_records}
             coords = self._shard_compute_coord[batch.group_idx]
             owners = [coords.get(indices[p], (0,))[0] for p in batch.params]
-            shapes = [tuple(p.shape) for p in batch.params]
             unique_owners = set(owners)
-            if (allow_expert_waves and 2 * len(owners) <= size and len(unique_owners) == len(owners)
+            if (overlap_w13 and size == len(owners) == len(unique_owners) == 2 and axes == [1, 1]
+                    and all(shape == _HMC_W13_SHAPE for shape in shapes)
+                    and all(p.dtype == torch.float32 for p in batch.params)
+                    and self.momentum_update_fn is None and self.post_update_fn is None
+                    and hasattr(MuonShardPlan, "contiguous_shards") and _supports_hmc_muon(device)):
+                transport = MuonShardPlan(pg, [_HMC_W13_WAVE_SHAPE] * 2, owners, axes, contiguous_shards=True)
+                plan = _DistributedW13Waves(transport)
+            elif (allow_expert_waves and 2 * len(owners) <= size and len(unique_owners) == len(owners)
                     and 0 not in axes and all(shape == _HMC_W13_SHAPE for shape in shapes)
                     and _supports_hmc_muon(device)):
                 idle = (rank for rank in range(size) if rank not in unique_owners)
                 wave_owners = [rank for owner in owners for rank in (owner, next(idle))]
-                wave_shape = (_HMC_W13_SHAPE[0] // 2, *_HMC_W13_SHAPE[1:])
-                transport = MuonShardPlan(pg, [wave_shape] * len(wave_owners), wave_owners,
+                transport = MuonShardPlan(pg, [_HMC_W13_WAVE_SHAPE] * len(wave_owners), wave_owners,
                                           [axis for axis in axes for _ in range(2)])
                 plan = _DistributedExpertWavePlan(transport)
             else:
