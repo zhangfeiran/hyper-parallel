@@ -271,6 +271,7 @@ A3 EDP2 的等长专家分片使用内置 Muon 数学时，策略还会在同一
 | `distributed_dense_coalesce` | 配合常驻工作交错，在同一 FSDP32 分区内合并两组各 11 张大矩阵。22 个计算 owner 每个接收一张完整矩阵。 |
 | `distributed_early_offload` | 配合常驻工作交错，最后一批的独立 BF16 输入就绪后，将专家 FP32 动量的 D2H 加入搬运队列。 |
 | `distributed_split_expert_swap` | 配合常驻工作交错且 `swap_times >= 16` 时，按 HSDP assignment 拆分符合条件的 HY106 专家分区。分区变小后，两个 staging arena 的容量降低，搬运字节相同。 |
+| `distributed_direct_momentum` | 使用配套 HMC 时，连续专家分片的 legacy Nesterov 直接把 BF16 结果写入非合并收发流水的发送缓冲。 |
 | `distributed_w13_wave_overlap` | 配合 balanced owner 和目的端 epilogue，将符合条件的 EDP2 W13 批分为两组四专家分别收发。每个原参数更新一次动量，两组分别写入本地参数的对应切片。 |
 
 在已验证的 A3 W13 布局上，若尾批有足够空闲 owner，可把原本顺序执行的两个四专家组分配到不同 rank。优化器仍更新一次动量，并把两组结果写入本地参数互不重叠的切片。

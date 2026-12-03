@@ -319,6 +319,7 @@ The following opt-in options also default to `False`. Use the same values on all
 | `distributed_dense_coalesce` | With resident overlap, combines eligible pairs of 11 large dense matrices within one FSDP32 partition. Each of the 22 compute owners receives one full matrix. |
 | `distributed_early_offload` | With resident overlap, queues the expert FP32 momentum offload after the last batch has produced its independent BF16 input. |
 | `distributed_split_expert_swap` | With resident overlap and `swap_times >= 16`, splits supported HY106 expert partitions at HSDP assignment boundaries. The smaller staging arenas transfer the same state bytes. |
+| `distributed_direct_momentum` | With a compatible HMC adapter, writes the legacy Nesterov BF16 result into the existing send buffer for contiguous expert shards on the unpaired distributed MegaMuon pipeline. |
 | `distributed_w13_wave_overlap` | With balanced owners and the owner epilogue, pipelines the two groups of four experts in eligible EDP2 W13 batches. The groups update disjoint parameter slices using a single momentum update for the original parameter. |
 
 With the validated A3 W13 layout, the same policy can send the two four-expert waves of one matrix

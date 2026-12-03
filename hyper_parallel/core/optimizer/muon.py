@@ -166,14 +166,23 @@ class _DistributedMuonRun:
     def submit(self, batch, plan, *, momentum_ready: Optional[Callable[[], None]] = None):
         optimizer = self.optimizer
         group = optimizer.param_groups[batch.group_idx]
-        inputs = optimizer._update_muon_momentum(group, batch.params)
-        shards = build_pad_ns_inputs(batch.params, inputs, optimizer._param_shard_metadata, fallback_dtype=torch.bfloat16)
-        if momentum_ready is not None:
-            momentum_ready()
-        if isinstance(plan, _DistributedW13Waves):
-            first_work = partial(self.local_window, batch.group_idx) if self.local_window is not None else None
-            self._submit_w13_waves(batch, plan.transport, shards, group, first_work)
-            return
+        first_work = partial(self.local_window, batch.group_idx) if self.local_window is not None else None
+        prepacked = (
+            optimizer.distributed_direct_momentum and getattr(plan, "contiguous_shards", False)
+            and group["nesterov"] and optimizer._update_muon_momentum_mode == "legacy"
+            and hasattr(self.engine, "submit_prepacked")
+        )
+        if not prepacked:
+            inputs = optimizer._update_muon_momentum(group, batch.params)
+            shards = build_pad_ns_inputs(
+                batch.params, inputs, optimizer._param_shard_metadata, fallback_dtype=torch.bfloat16,
+            )
+            if momentum_ready is not None:
+                momentum_ready()
+            if isinstance(plan, _DistributedW13Waves):
+                self._submit_w13_waves(batch, plan.transport, shards, group, first_work)
+                return
+        device = to_local_if_dtensor(batch.params[0].data).device if prepacked else shards[0].device
         split_experts = isinstance(plan, _DistributedExpertWavePlan)
         if split_experts:
             shards = [wave for shard in shards for wave in shard.chunk(2, dim=0)]
@@ -186,7 +195,7 @@ class _DistributedMuonRun:
             optimizer.distributed_reuse_w13_input and owner_epilogue and not split_experts
             and group["ns_variant"] == "asym5" and group["ns_steps"] == 5 and group["ns_epsilon"] == 1e-10
             and len(owned) == 1 and tuple(owned[0].shape) == _HMC_W13_SHAPE
-            and _supports_hmc_muon(shards[0].device)
+            and _supports_hmc_muon(device)
         )
 
         def compute(matrices):
@@ -227,8 +236,23 @@ class _DistributedMuonRun:
             if batch.last_in_assignment and batch.assignment.is_replicated:
                 self.broadcaster.flush_group(batch.assignment)
 
-        first_work = partial(self.local_window, batch.group_idx) if self.local_window is not None else None
-        self.engine.submit(plan, shards, compute=compute, apply=apply, during_first_gather=first_work)
+        if prepacked:
+            def prepare(destinations):
+                outputs = dict(zip(batch.params, destinations, strict=True))
+                inputs = optimizer._update_muon_momentum(group, batch.params, outputs=outputs)
+                for param, out in outputs.items():
+                    value = inputs.get(param)
+                    if value is None:
+                        out.zero_()
+                    elif value is not out:
+                        out.copy_(value)
+                if momentum_ready is not None:
+                    momentum_ready()
+
+            self.engine.submit_prepacked(plan, device, prepare=prepare, compute=compute, apply=apply,
+                                         during_first_gather=first_work)
+        else:
+            self.engine.submit(plan, shards, compute=compute, apply=apply, during_first_gather=first_work)
 
     def _apply_owner_return(self, plan, weights, updates, group):
         """Pass same-stream lifetime information only for the local paired results."""
@@ -292,6 +316,7 @@ _MUON_ADVANCED_DEFAULTS: Dict[str, Any] = {
     "distributed_owner_return_same_stream": False,
     "local_expert_fused_ns": False,
     "distributed_strided_owner_return": False,
+    "distributed_direct_momentum": False,
 }
 
 
@@ -323,6 +348,7 @@ class _MuonAdvancedOptions:
     distributed_owner_return_same_stream: bool
     local_expert_fused_ns: bool
     distributed_strided_owner_return: bool
+    distributed_direct_momentum: bool
 
 
 def _resolve_muon_advanced_options(options: Dict[str, Any]) -> _MuonAdvancedOptions:
@@ -559,6 +585,8 @@ class Muon(BaseDistributedOptimizer):
                 writeback. Requires a HyperMulticore backend with support for these batches.
             distributed_strided_owner_return: Apply aligned local expert slices in their
                 native layout. Requires distributed_owner_return_same_stream and a matching adapter.
+            distributed_direct_momentum: Produce legacy Nesterov BF16 values directly in
+                contiguous expert dispatch buffers on the unpaired HMC owner pipeline.
             distributed_paired_exchange: Combine peer dispatch and return for supported two-rank
                 contiguous expert shard plans. Requires a matching HyperMulticore build.
             distributed_owner_policy: "size" uses the original size-based owner assignment.
@@ -600,6 +628,12 @@ class Muon(BaseDistributedOptimizer):
         if advanced.distributed_paired_exchange and compute_backend != "distributed_mega_muon":
             raise ValueError("distributed_paired_exchange requires distributed_mega_muon")
         self.distributed_paired_exchange = advanced.distributed_paired_exchange
+        if not isinstance(advanced.distributed_direct_momentum, bool):
+            raise TypeError("distributed_direct_momentum must be a bool")
+        if advanced.distributed_direct_momentum and (compute_backend != "distributed_mega_muon"
+                                                     or advanced.distributed_paired_exchange):
+            raise ValueError("distributed_direct_momentum requires unpaired distributed_mega_muon")
+        self.distributed_direct_momentum = advanced.distributed_direct_momentum
         if not isinstance(advanced.distributed_owner_epilogue, bool):
             raise TypeError("distributed_owner_epilogue must be a bool")
         if advanced.distributed_owner_epilogue and compute_backend != "distributed_mega_muon":
@@ -1294,6 +1328,8 @@ class Muon(BaseDistributedOptimizer):
             self,
             group: Dict[str, Any],
             params: List[torch.Tensor],
+            *,
+            outputs: Optional[Dict[torch.Tensor, torch.Tensor]] = None,
     ) -> Dict[torch.nn.Parameter, torch.Tensor]:
         """Compute first-order momentum and return bfloat16 NS inputs."""
         momentum = group["momentum"]
@@ -1338,6 +1374,9 @@ class Muon(BaseDistributedOptimizer):
                         for g, b in zip(grads, bufs))):
             from hyper_multicore.experimental import muon_nesterov_step
 
+            if outputs is not None:
+                return {p: muon_nesterov_step(g, b, momentum1, momentum2, out=outputs[p])
+                        for p, g, b in zip(valid_params, grads, bufs)}
             return {p: muon_nesterov_step(g, b, momentum1, momentum2) for p, g, b in zip(valid_params, grads, bufs)}
 
         if self._update_muon_momentum_mode == "vanilla":
