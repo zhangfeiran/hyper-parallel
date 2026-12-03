@@ -84,6 +84,23 @@ def test_build_shard_metadata_updates_existing_record():
     assert latest_meta.stage_metas[0].split_sizes == (3,)
 
 
+def test_owner_epilogue_keeps_peer_stream_protection():
+    """Only NS results produced by the local owner may use same-stream lifetime."""
+    writeback = MagicMock()
+    experimental = SimpleNamespace(apply_muon_update_=writeback)
+    weights, updates = (object(), object()), (object(), object())
+    group = dict(lr=0.125, weight_decay=0.0, apply_lr_in_update=False,
+                 matched_adamw_rms=0.0, zero_rms_scale_mode="use_lr")
+
+    with patch.dict("sys.modules", {"hyper_multicore.experimental": experimental}):
+        Muon._apply_owner_updates(weights, updates, [(4, 8), (4, 8)], group, current_stream_owners=(1,))
+
+    assert writeback.call_args_list == [
+        call(weights[0], updates[0], 1.0, 1.0, -0.125),
+        call(weights[1], updates[1], 1.0, 1.0, -0.125, update_on_current_stream=True),
+    ]
+
+
 def test_distributed_mega_muon_enables_overlap_and_resets_derived_plans():
     """A single backend selects the owner pipeline and rebuilding drops parameter identity plans."""
     param = torch.nn.Parameter(torch.ones(4, 6))

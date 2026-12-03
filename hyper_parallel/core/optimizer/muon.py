@@ -221,7 +221,7 @@ class _DistributedMuonRun:
             if split_experts:
                 weights = [wave for weight in weights for wave in weight.chunk(2, dim=0)]
             if owner_epilogue:
-                optimizer._apply_owner_updates(weights, updates, plan.shapes, group)
+                self._apply_owner_return(plan, weights, updates, group)
             else:
                 optimizer._update_local_shards(weights, updates, group)
             if batch.last_in_assignment and batch.assignment.is_replicated:
@@ -229,6 +229,16 @@ class _DistributedMuonRun:
 
         first_work = partial(self.local_window, batch.group_idx) if self.local_window is not None else None
         self.engine.submit(plan, shards, compute=compute, apply=apply, during_first_gather=first_work)
+
+    def _apply_owner_return(self, plan, weights, updates, group):
+        """Pass same-stream lifetime information only for the local paired results."""
+        optimizer = self.optimizer
+        if (optimizer.distributed_owner_return_same_stream and optimizer.distributed_paired_exchange
+                and plan.size == 2 and plan.contiguous_shards and plan.owned):
+            # The paired exchange returns local NS views for owned indices and HCCL views for the peers.
+            optimizer._apply_owner_updates(weights, updates, plan.shapes, group, current_stream_owners=plan.owned)
+        else:
+            optimizer._apply_owner_updates(weights, updates, plan.shapes, group)
 
     def _submit_w13_waves(self, batch, transport, shards, group, first_work):
         """Expose each B4 result while preserving one FP32 momentum update per parameter."""
@@ -242,7 +252,7 @@ class _DistributedMuonRun:
         def apply(updates, destinations, last_wave):
             if last_wave and self.local_window is not None:
                 self.local_window(batch.group_idx)
-            self.optimizer._apply_owner_updates(destinations, updates, transport.shapes, group)
+            self._apply_owner_return(transport, destinations, updates, group)
 
         weights = [to_local_if_dtensor(param.data) for param in batch.params]
         wave_size = _HMC_W13_WAVE_SHAPE[0]
@@ -276,6 +286,7 @@ _MUON_ADVANCED_DEFAULTS: Dict[str, Any] = {
     "distributed_split_expert_swap": False,
     "distributed_split_swap_copies": False,
     "distributed_reuse_w13_input": False,
+    "distributed_owner_return_same_stream": False,
 }
 
 
@@ -304,6 +315,7 @@ class _MuonAdvancedOptions:
     distributed_split_expert_swap: bool
     distributed_split_swap_copies: bool
     distributed_reuse_w13_input: bool
+    distributed_owner_return_same_stream: bool
 
 
 def _resolve_muon_advanced_options(options: Dict[str, Any]) -> _MuonAdvancedOptions:
@@ -532,6 +544,9 @@ class Muon(BaseDistributedOptimizer):
                 with the same number of staging arenas. Requires distributed_resident_overlap.
             distributed_reuse_w13_input: Reuse private owner input storage for eligible
                 A3 W13 NS results. Requires distributed_owner_epilogue and HyperMulticore support.
+            distributed_owner_return_same_stream: Avoid allocator stream registration for the
+                local NS results of paired owner exchange. Requires distributed_owner_epilogue
+                and distributed_paired_exchange.
             distributed_paired_exchange: Combine peer dispatch and return for supported two-rank
                 contiguous expert shard plans. Requires a matching HyperMulticore build.
             distributed_owner_policy: "size" uses the original size-based owner assignment.
@@ -583,6 +598,7 @@ class Muon(BaseDistributedOptimizer):
                                    ("distributed_split_expert_swap", "distributed_resident_overlap"),
                                    ("distributed_split_swap_copies", "distributed_resident_overlap"),
                                    ("distributed_reuse_w13_input", "distributed_owner_epilogue"),
+                                   ("distributed_owner_return_same_stream", "distributed_owner_epilogue"),
                                    ("distributed_w13_wave_overlap", "distributed_owner_epilogue")):
             value = getattr(advanced, option)
             if not isinstance(value, bool):
@@ -590,6 +606,8 @@ class Muon(BaseDistributedOptimizer):
             if value and not getattr(advanced, dependency):
                 raise ValueError(f"{option} requires {dependency}")
             setattr(self, option, value)
+        if self.distributed_owner_return_same_stream and not self.distributed_paired_exchange:
+            raise ValueError("distributed_owner_return_same_stream requires distributed_paired_exchange")
         if advanced.distributed_owner_policy not in ("size", "balanced"):
             raise ValueError("distributed_owner_policy must be 'size' or 'balanced'")
         if advanced.distributed_owner_policy != "size" and compute_backend != "distributed_mega_muon":
@@ -2012,7 +2030,7 @@ class Muon(BaseDistributedOptimizer):
         self._update_local_shards(all_local_params, all_update_shards, group)
 
     @staticmethod
-    def _apply_owner_updates(weights, updates, shapes, group) -> None:
+    def _apply_owner_updates(weights, updates, shapes, group, *, current_stream_owners: Sequence[int] = ()) -> None:
         """Apply each owner result with its full matrix scale on the destination rank."""
         from hyper_multicore.experimental import apply_muon_update_
 
@@ -2020,11 +2038,14 @@ class Muon(BaseDistributedOptimizer):
         decay = 1.0 - lr * group["weight_decay"]
         inline_lr = group["apply_lr_in_update"]
         alpha = 1.0 if inline_lr else -lr
-        for weight, update, shape in zip(weights, updates, shapes, strict=True):
+        for index, (weight, update, shape) in enumerate(zip(weights, updates, shapes, strict=True)):
             scale = _muon_scale_for_shape(shape, group["matched_adamw_rms"], group["zero_rms_scale_mode"])
             if inline_lr:
                 scale *= -lr
-            apply_muon_update_(weight, update, scale, decay, alpha)
+            if index in current_stream_owners:
+                apply_muon_update_(weight, update, scale, decay, alpha, update_on_current_stream=True)
+            else:
+                apply_muon_update_(weight, update, scale, decay, alpha)
 
     @staticmethod
     def _update_local_shards(all_local_params, all_update_shards, group) -> None:
