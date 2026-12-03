@@ -262,6 +262,7 @@ _MUON_ADVANCED_DEFAULTS: Dict[str, Any] = {
     "distributed_w13_wave_overlap": False,
     "distributed_early_offload": False,
     "distributed_split_expert_swap": False,
+    "distributed_split_swap_copies": False,
 }
 
 
@@ -288,6 +289,7 @@ class _MuonAdvancedOptions:
     distributed_w13_wave_overlap: bool
     distributed_early_offload: bool
     distributed_split_expert_swap: bool
+    distributed_split_swap_copies: bool
 
 
 def _resolve_muon_advanced_options(options: Dict[str, Any]) -> _MuonAdvancedOptions:
@@ -512,6 +514,8 @@ class Muon(BaseDistributedOptimizer):
                 have been enqueued on the supported resident overlap path.
             distributed_split_expert_swap: Split the transferred HY106 expert partitions into
                 single HSDP assignments to limit the size of each packed staging arena.
+            distributed_split_swap_copies: Run packed H2D and D2H on separate streams
+                with the same number of staging arenas. Requires distributed_resident_overlap.
             distributed_paired_exchange: Combine peer dispatch and return for supported two-rank
                 contiguous expert shard plans. Requires a matching HyperMulticore build.
             distributed_owner_policy: "size" uses the original size-based owner assignment.
@@ -561,6 +565,7 @@ class Muon(BaseDistributedOptimizer):
         for option, dependency in (("distributed_dense_coalesce", "distributed_resident_overlap"),
                                    ("distributed_early_offload", "distributed_resident_overlap"),
                                    ("distributed_split_expert_swap", "distributed_resident_overlap"),
+                                   ("distributed_split_swap_copies", "distributed_resident_overlap"),
                                    ("distributed_w13_wave_overlap", "distributed_owner_epilogue")):
             value = getattr(advanced, option)
             if not isinstance(value, bool):

@@ -558,6 +558,7 @@ class MuonSwapAdapter(StateSwapAdapter):
                 self.runtime.run_delayed_packed_pipeline(
                     batch_lists, step_context, resident.consume_batch, pipeline.finish,
                     before_prefetch_wait=resident.run_window,
+                    split_copies=self.optimizer.distributed_split_swap_copies,
                 )
         except Exception:
             try:

@@ -1981,6 +1981,50 @@ class TestSwapRuntimePackedStep(unittest.TestCase):
         self.assertTrue(torch.equal(slot.cpu_tensor, expected + 1))
         self.assertIsNone(slot.event)
 
+    def test_split_copies_wait_for_the_last_transfer_across_empty_batches(self):
+        """An empty batch leaves its arena unavailable until the preceding D2H finishes."""
+        runtime = self.runtime
+        first = self._prepared_slot(torch.zeros(4))
+        last = self._prepared_slot(torch.ones(4))
+        runtime.prepare_packed_host([first, last])
+        upload, download, compute = mock.Mock(), mock.Mock(), mock.Mock()
+        runtime._copy_stream = upload
+        runtime._get_copy_stream = lambda: upload
+        runtime.current_stream = lambda: compute
+        runtime.new_stream = lambda: download
+        runtime.stream_context = lambda stream: contextlib.nullcontext()
+        initial_ready, released, written, final_ready, final_release, final_written = (
+            mock.Mock() for _ in range(6)
+        )
+        runtime.record_event = mock.Mock(
+            side_effect=[initial_ready, released, written, final_ready, final_release, final_written],
+        )
+
+        def consume(index, batch, _, complete):
+            if batch:
+                batch[0].slots[0].tensor.add_(index + 2)
+            complete(index)
+
+        runtime.run_delayed_packed_pipeline(
+            [[_unit(first)], [], [], [], [_unit(last)]], None, consume, lambda *_: None, split_copies=True,
+        )
+
+        self.assertEqual(
+            runtime.record_event.call_args_list,
+            [mock.call(upload), mock.call(compute), mock.call(download)] * 2,
+        )
+        initial_ready.wait.assert_called_once_with(compute)
+        written.wait.assert_called_once_with(upload)
+        final_ready.wait.assert_called_once_with(compute)
+        released.wait.assert_called_once_with(download)
+        final_release.wait.assert_called_once_with(download)
+        upload.synchronize.assert_called_once_with()
+        download.synchronize.assert_called_once_with()
+        compute.synchronize.assert_not_called()
+        self.assertEqual((first.state, last.state), ("host", "host"))
+        torch.testing.assert_close(first.cpu_tensor, torch.full((4,), 2.0))
+        torch.testing.assert_close(last.cpu_tensor, torch.full((4,), 7.0))
+
     def test_end_packed_step_releases_arenas_and_step_local_state(self):
         """Teardown shrinks both arenas and clears every per-step mapping."""
         runtime = self.runtime

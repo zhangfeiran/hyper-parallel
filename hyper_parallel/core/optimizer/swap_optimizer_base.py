@@ -144,6 +144,8 @@ class PipelineSwapRuntime:
         """Initialize instance-owned streams and packed storage metadata."""
         self.config = config
         self._copy_stream: Optional[Any] = None
+        self._packed_offload_stream: Optional[Any] = None
+        self._split_packed_copies = False
         self._packed_enabled = bool(getattr(config, "packed_swap", True))
         self._host_buffers: Dict[Any, Any] = {}
         self._host_layout_signature = ()
@@ -151,6 +153,7 @@ class PipelineSwapRuntime:
         self._staging_arenas: List[Optional[_StagingArena]] = [None, None]
         self._packed_ready_events: Dict[int, Any] = {}
         self._packed_offload_events: Dict[int, Any] = {}
+        self._packed_reuse_events: Dict[int, Any] = {}
         self._pending_packed_transfer = None
         self._packed_tail_event: Optional[Any] = None
         self._packed_device_views: Dict[Any, Any] = {}
@@ -344,6 +347,7 @@ class PipelineSwapRuntime:
             finish_pipeline: Callable[[Any, Callable[[int], None]], None],
             *,
             before_prefetch_wait: Optional[Callable[[int], None]] = None,
+            split_copies: bool = False,
     ) -> None:
         """Run a packed or zero-transfer pipeline whose compute may outlive one batch.
 
@@ -363,6 +367,8 @@ class PipelineSwapRuntime:
                 completed batch indices through the supplied callback.
             before_prefetch_wait: Optional independent device work before the
                 compute stream waits for a packed batch.
+            split_copies: Use separate packed copy streams and wait for staging
+                only in batches that transfer state.
 
         Raises:
             RuntimeError: If the completion protocol would reuse live staging
@@ -379,6 +385,7 @@ class PipelineSwapRuntime:
 
         submitted = set()
         finished = set()
+        previous_batches = [None, None]
         next_completion = 0
 
         def submit_completion(completed_index: int) -> None:
@@ -415,6 +422,7 @@ class PipelineSwapRuntime:
             return
 
         try:
+            self._split_packed_copies = split_copies
             self.begin_packed_step(batch_lists)
             self.enqueue_packed_prefetch(0, 0)
             if len(batch_lists) > 1:
@@ -429,13 +437,16 @@ class PipelineSwapRuntime:
                     )
                 if before_prefetch_wait is not None:
                     before_prefetch_wait(batch_index)
-                self.wait_packed_prefetch(batch_index, staging_index)
-                completed_index = batch_index - 2
-                if completed_index >= 0:
-                    self.wait_packed_offload(completed_index)
-                    self.finish_packed_offload(completed_index)
-                    finished.add(completed_index)
-                self.activate_packed_batch(batch_index, staging_index)
+                if not split_copies or self._packed_batch_plans[batch_index].regions:
+                    self.wait_packed_prefetch(batch_index, staging_index)
+                    completed_index = previous_batches[staging_index]
+                    if completed_index is not None:
+                        if not split_copies:
+                            self.wait_packed_offload(completed_index)
+                        self.finish_packed_offload(completed_index)
+                        finished.add(completed_index)
+                    self.activate_packed_batch(batch_index, staging_index)
+                    previous_batches[staging_index] = batch_index
                 consume_batch(batch_index, batch, step_context, submit_completion)
 
             finish_pipeline(step_context, submit_completion)
@@ -444,13 +455,17 @@ class PipelineSwapRuntime:
                     "Delayed optimizer pipeline did not complete every swap batch: "
                     f"completed {next_completion} of {len(batch_lists)}."
                 )
-            for batch_index in range(len(batch_lists)):
-                if batch_index in finished:
-                    continue
-                self.wait_packed_offload(batch_index)
-                self.finish_packed_offload(batch_index)
+            if not split_copies:
+                for batch_index in range(len(batch_lists)):
+                    if batch_index in finished:
+                        continue
+                    self.wait_packed_offload(batch_index)
+                    self.finish_packed_offload(batch_index)
         finally:
-            self.end_packed_step()
+            try:
+                self.end_packed_step()
+            finally:
+                self._split_packed_copies = False
 
     def run_delayed_per_tensor_pipeline(
             self,
@@ -1158,10 +1173,13 @@ class PipelineSwapRuntime:
         self._packed_ready_events = {}
         self._packed_offload_events = {}
 
-    def enqueue_packed_prefetch(self, batch_index: int, staging_index: int) -> None:
+    def enqueue_packed_prefetch(self, batch_index: int, staging_index: int, reuse_event: Any = None) -> None:
         """Enqueue one packed H2D and record its ready event."""
+        if self._split_packed_copies and not self._packed_batch_plans[batch_index].regions:
+            return
         copy_stream = self._get_copy_stream()
         with self.stream_context(copy_stream):
+            self.wait_event(reuse_event, copy_stream)
             self._copy_packed_to_device(batch_index, staging_index)
             ready_event = self.record_event(copy_stream)
         self._packed_ready_events[batch_index] = ready_event
@@ -1207,7 +1225,17 @@ class PipelineSwapRuntime:
             next_index: Optional[int],
             staging_index: int,
     ) -> None:
-        """Serialize current D2H and next same-parity H2D on the copy stream."""
+        """Offload released state before reuse of the same staging arena."""
+        if self._split_packed_copies:
+            reuse_event = self._enqueue_packed_d2h(batch_index, staging_index)
+            if reuse_event is not None:
+                self._packed_reuse_events[staging_index] = reuse_event
+            if next_index is not None:
+                self.enqueue_packed_prefetch(
+                    next_index, staging_index, self._packed_reuse_events.get(staging_index),
+                )
+            return
+
         copy_stream = self._get_copy_stream()
         compute_event = self._record_current_stream_event()
         with self.stream_context(copy_stream):
@@ -1225,6 +1253,23 @@ class PipelineSwapRuntime:
         self._packed_tail_event = chain_event
         if next_index is not None:
             self._packed_ready_events[next_index] = chain_event
+
+    def _enqueue_packed_d2h(self, batch_index: int, staging_index: int) -> Any:
+        """Send a nonempty batch back on the independent offload stream."""
+        regions = self._packed_batch_plans[batch_index].regions
+        if not regions:
+            return None
+        if self._packed_offload_stream is None:
+            self._packed_offload_stream = self.new_stream()
+        stream = self._packed_offload_stream
+        compute_event = self._record_current_stream_event()
+        with self.stream_context(stream):
+            self.wait_event(compute_event, stream)
+            self._copy_packed_to_host(batch_index, staging_index)
+            for region in regions.values():
+                for slot in region.slots:
+                    slot.state = "d2h"
+            return self.record_event(stream)
 
     def wait_packed_offload(self, batch_index: int) -> None:
         """Order the compute stream after a packed transfer chain."""
@@ -1250,6 +1295,8 @@ class PipelineSwapRuntime:
             self._copy_stream.synchronize()
         elif self._packed_tail_event is not None:
             self.wait_event(self._packed_tail_event, None)
+        if self._split_packed_copies and self._packed_offload_stream is not None:
+            self._packed_offload_stream.synchronize()
         active_slots: Dict[int, Any] = {}
         for batch_plan in self._packed_batch_plans:
             for region in batch_plan.regions.values():
@@ -1257,10 +1304,11 @@ class PipelineSwapRuntime:
                     if slot.state in ("device", "d2h"):
                         active_slots[id(slot)] = slot
         if active_slots:
-            compute_stream = self.current_stream()
-            synchronize = getattr(compute_stream, "synchronize", None)
-            if synchronize is not None:
-                synchronize()
+            if not self._split_packed_copies or any(slot.state == "device" for slot in active_slots.values()):
+                compute_stream = self.current_stream()
+                synchronize = getattr(compute_stream, "synchronize", None)
+                if synchronize is not None:
+                    synchronize()
             for slot in active_slots.values():
                 if slot.state == "device":
                     slot.cpu_tensor.copy_(self._storage_tensor(slot.tensor).detach(), non_blocking=False)
@@ -1281,6 +1329,7 @@ class PipelineSwapRuntime:
         self._packed_batch_plans = []
         self._packed_ready_events = {}
         self._packed_offload_events = {}
+        self._packed_reuse_events = {}
         self._packed_tail_event = None
 
     @staticmethod
