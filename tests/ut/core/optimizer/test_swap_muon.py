@@ -1079,6 +1079,7 @@ class TestMuonLogicalSchedule(unittest.TestCase):
         optimizer = SimpleNamespace(
             compute_backend="distributed_mega_muon",
             distributed_resident_overlap=True,
+            distributed_split_expert_swap=True,
             reshape_fn=None,
             zeropower_fn=None,
             ns_transform_fn=None,
@@ -1108,8 +1109,11 @@ class TestMuonLogicalSchedule(unittest.TestCase):
                 mock.patch("hyper_parallel.core.optimizer.swap_muon.dist.get_world_size",
                            side_effect=lambda group: 2 if group == expert_group else 32):
             self.assertEqual(adapter._resident_dense_windows(batches), {0: (6, 7), 2: (8, 9), 3: (10, 11)})
+            split = [batch for batch in batches[:4] for _ in range(2)] + batches[4:]
+            self.assertEqual(adapter._resident_dense_windows(split), {0: (10, 11), 2: (12, 13), 4: (14, 15)})
             batches[3][0].hsdp_assign.owned_params = [torch.empty((8, 4096, 1408), device=device)]
             self.assertEqual(adapter._resident_dense_windows(batches), {})
+            self.assertEqual(adapter._resident_dense_windows(split), {})
 
     def test_resident_dense_coalesces_only_whole_assignments_on_one_group(self):
         """Give every matrix one owner while preserving packed partition boundaries."""
@@ -1133,6 +1137,31 @@ class TestMuonLogicalSchedule(unittest.TestCase):
             self.assertEqual(len(pipeline._plan_operations(6, [first, first])), 2)
             assignment.is_replicated = True
             self.assertEqual(len(pipeline._plan_operations(6, [first, second])), 2)
+
+    def test_owner_partition_reports_as_soon_as_last_momentum_is_ready(self):
+        """Submit offload inside the last owner batch before its collectives."""
+        device = torch.device("meta")
+        group = mock.sentinel.expert_group
+        muon = mock.Mock(compute_backend="distributed_mega_muon")
+        muon._distributed_shard_plan.return_value = SimpleNamespace(group=group)
+        adapter = mock.Mock(optimizer=muon)
+        adapter._shard_pipeline_key.return_value = (device, (group,), ())
+        adapter._iter_shard_batches.return_value = [_ShardBatch(0, mock.Mock(), [], False),
+                                                    _ShardBatch(0, mock.Mock(), [], True)]
+        pipeline = _MuonCrossPartitionPipeline(adapter, mock.Mock(), early_offload=True)
+        unit = SimpleNamespace(slots=[SimpleNamespace(swappable=True)])
+        order = []
+
+        def submit(_batch, _plan, *, momentum_ready=None):
+            order.append("momentum")
+            if momentum_ready is not None:
+                momentum_ready()
+            order.append("collective")
+
+        with mock.patch("hyper_parallel.core.optimizer.swap_muon._DistributedMuonRun") as engine:
+            engine.return_value.submit.side_effect = submit
+            pipeline.consume_batch(0, [unit], None, lambda index: order.append(f"offload:{index}"))
+        self.assertEqual(order, ["momentum", "collective", "momentum", "offload:0", "collective"])
 
     def test_cross_partition_pipeline_requires_a_delayed_hsdp_boundary(self):
         """Disabled delayed execution and local-work schedules keep the fallback path."""

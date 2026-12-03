@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from collections import defaultdict, deque
 from dataclasses import dataclass
+from functools import partial
 from itertools import groupby
 import math
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
@@ -518,10 +519,16 @@ class MuonSwapAdapter(StateSwapAdapter):
             partitions,
             unit_costs=[partition.logical_nbytes for partition in partitions],
         )
-        return [
+        batches = [
             [unit for partition in batch for unit in partition.units]
             for batch in planned
         ]
+        if (len(batches) == 12 and self.config.swap_times >= 16 and self.optimizer.distributed_split_expert_swap
+                and all(len(batch) == 2 for batch in batches[:4])):
+            split = [[unit] for batch in batches[:4] for unit in batch] + batches[4:]
+            if self._resident_dense_window_plan(split):
+                return split
+        return batches
 
     def run_pipeline(
             self,
@@ -534,11 +541,13 @@ class MuonSwapAdapter(StateSwapAdapter):
             super().run_pipeline(batch_lists, step_context)
             return
 
+        windows = self._resident_dense_windows(batch_lists)
         pipeline = _MuonCrossPartitionPipeline(
             self,
             step_context["broadcaster"],
         )
-        windows = self._resident_dense_windows(batch_lists)
+        if windows:
+            pipeline.early_offload = self.optimizer.distributed_early_offload
         resident = _ResidentDenseMuon(pipeline, batch_lists, windows) if windows else None
         try:
             if resident is None:
@@ -559,12 +568,27 @@ class MuonSwapAdapter(StateSwapAdapter):
             raise
 
     def _resident_dense_windows(self, batches):
+        """Bind the resident schedule to an available packed state."""
+        windows = self._resident_dense_window_plan(batches)
+        if not windows or not self.runtime.supports_packed_pipeline(batches):
+            return {}
+        if any(slot.swappable for window in windows.values() for index in window
+               for unit in batches[index] for slot in unit.slots):
+            raise RuntimeError("Resident dense Muon partition unexpectedly contains swappable momentum")
+        return windows
+
+    def _resident_dense_window_plan(self, batches):
         """Plan resident dense owner work from the rank-independent shard geometry."""
         opt = self.optimizer
         if (not getattr(opt, "distributed_resident_overlap", False) or opt.compute_backend != "distributed_mega_muon"
                 or opt.reshape_fn is not None or opt.zeropower_fn is not None or opt.ns_transform_fn is not None
-                or opt.post_update_fn is not None or len(batches) != 12
-                or not self.runtime.supports_packed_pipeline(batches)):
+                or opt.post_update_fn is not None):
+            return {}
+        if len(batches) == 12:
+            transferred = 4
+        elif len(batches) == 16 and opt.distributed_split_expert_swap:
+            transferred = 8
+        else:
             return {}
         if any(not batch for batch in batches):
             return {}
@@ -572,11 +596,11 @@ class MuonSwapAdapter(StateSwapAdapter):
         if device is None or not _supports_hmc_muon(device):
             return {}
 
-        # HY106 partial residency has four transferred expert partitions,
-        # followed by resident W2 and dense work. The collective order comes
-        # from equal logical shards, independent of this rank's gradients.
+        # Order the transferred W13 work, resident W2 and dense work using
+        # equal logical shards so local gradient presence cannot change it.
+        dense_start = transferred + 2
         for index, batch in enumerate(batches):
-            width = 2 if index < 6 else 32
+            width = 2 if index < dense_start else 32
             exceeds_threshold = False
             for unit in batch:
                 assignment = unit.hsdp_assign
@@ -587,12 +611,12 @@ class MuonSwapAdapter(StateSwapAdapter):
                     if param.dtype != torch.float32 or opt._equal_shard_axis(param, width) is None:
                         return {}
                     exceeds_threshold |= param.numel() // width >= self.config.min_numel
-            if exceeds_threshold != (index < 4):
+            if exceeds_threshold != (index < transferred):
                 return {}
-        if any(slot.swappable for batch in batches[6:] for unit in batch for slot in unit.slots):
-            raise RuntimeError("Resident dense Muon partition unexpectedly contains swappable momentum")
         # Run resident work between the initial prefetch and the first
         # two arena-reuse waits, while expert state transfers can progress.
+        if transferred == 8:
+            return {0: (10, 11), 2: (12, 13), 4: (14, 15)}
         return {0: (6, 7), 2: (8, 9), 3: (10, 11)}
 
     def _supports_cross_partition_pipeline(
@@ -939,14 +963,15 @@ class _MuonCrossPartitionPipeline:
             broadcaster: AsyncReplicateBroadcaster,
             *,
             coalesce_dense: bool = False,
+            early_offload: bool = False,
     ) -> None:
         """Bind the adapter and initialize an empty native pipeline."""
         self.adapter = adapter
         self.optimizer = adapter.optimizer
         self.broadcaster = broadcaster
         self.coalesce_dense = coalesce_dense
+        self.early_offload = early_offload
         self._remaining: Dict[int, int] = {}
-        self._fed = set()
         self._reported = set()
         self._report_completion: Optional[Callable[[int], None]] = None
         self._distributed = None
@@ -982,7 +1007,6 @@ class _MuonCrossPartitionPipeline:
                     self._flush_segment()
                 self._push_shard(batch_index, key, unit, shard_batch)
 
-            self._fed.add(batch_index)
             self._mark_ready(batch_index)
         finally:
             self._report_completion = None
@@ -1029,9 +1053,14 @@ class _MuonCrossPartitionPipeline:
                     self._flush_segment()
                     self._active_key = key
                     self._distributed = _DistributedMuonRun(self.optimizer, plan.group, self.broadcaster)
-                self._distributed.submit(batch, plan)
-                # Dispatch has consumed the momentum input into independent HMC buffers.
-                self._complete_operation(owner)
+                if (self.early_offload and self._remaining[owner] == 1
+                        and any(slot.swappable for slot in unit.slots)):
+                    # The built-in momentum update materializes separate BF16 storage.
+                    # Releasing at that event lets D2H overlap the owner's collectives.
+                    self._distributed.submit(batch, plan, momentum_ready=partial(self._complete_operation, owner))
+                else:
+                    self._distributed.submit(batch, plan)
+                    self._complete_operation(owner)
                 return
         if self._distributed is not None:
             self._flush_segment()
@@ -1133,7 +1162,7 @@ class _MuonCrossPartitionPipeline:
 
     def _mark_ready(self, owner: int) -> None:
         """Immediately report a fully fed batch whose momentum is no longer read."""
-        if owner not in self._fed or self._remaining.get(owner) != 0 or owner in self._reported:
+        if self._remaining.get(owner) != 0 or owner in self._reported:
             return
         if self._report_completion is None:
             raise RuntimeError("Muon swap completion was produced outside the packed runtime callback.")

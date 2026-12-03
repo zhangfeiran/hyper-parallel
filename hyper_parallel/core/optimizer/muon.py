@@ -163,11 +163,13 @@ class _DistributedMuonRun:
         self.broadcaster = broadcaster
         self.local_window = local_window
 
-    def submit(self, batch, plan):
+    def submit(self, batch, plan, *, momentum_ready: Optional[Callable[[], None]] = None):
         optimizer = self.optimizer
         group = optimizer.param_groups[batch.group_idx]
         inputs = optimizer._update_muon_momentum(group, batch.params)
         shards = build_pad_ns_inputs(batch.params, inputs, optimizer._param_shard_metadata, fallback_dtype=torch.bfloat16)
+        if momentum_ready is not None:
+            momentum_ready()
         if isinstance(plan, _DistributedW13Waves):
             first_work = partial(self.local_window, batch.group_idx) if self.local_window is not None else None
             self._submit_w13_waves(batch, plan.transport, shards, group, first_work)
@@ -253,6 +255,8 @@ _MUON_ADVANCED_DEFAULTS: Dict[str, Any] = {
     "distributed_resident_overlap": False,
     "distributed_dense_coalesce": False,
     "distributed_w13_wave_overlap": False,
+    "distributed_early_offload": False,
+    "distributed_split_expert_swap": False,
 }
 
 
@@ -277,6 +281,8 @@ class _MuonAdvancedOptions:
     distributed_resident_overlap: bool
     distributed_dense_coalesce: bool
     distributed_w13_wave_overlap: bool
+    distributed_early_offload: bool
+    distributed_split_expert_swap: bool
 
 
 def _resolve_muon_advanced_options(options: Dict[str, Any]) -> _MuonAdvancedOptions:
@@ -497,6 +503,10 @@ class Muon(BaseDistributedOptimizer):
                 Requires distributed_resident_overlap and the supported A3 FSDP32 geometry.
             distributed_w13_wave_overlap: Dispatch and return W13 in four-expert waves for eligible
                 A3 EDP2 owner batches. Requires distributed_owner_epilogue.
+            distributed_early_offload: Release packed expert momentum once the last BF16 inputs
+                have been enqueued on the supported resident overlap path.
+            distributed_split_expert_swap: Split the transferred HY106 expert partitions into
+                single HSDP assignments to limit the size of each packed staging arena.
             distributed_paired_exchange: Combine peer dispatch and return for supported two-rank
                 contiguous expert shard plans. Requires a matching HyperMulticore build.
             distributed_owner_policy: "size" uses the original size-based owner assignment.
@@ -544,6 +554,8 @@ class Muon(BaseDistributedOptimizer):
             raise ValueError("distributed_resident_overlap requires distributed_mega_muon")
         self.distributed_resident_overlap = advanced.distributed_resident_overlap
         for option, dependency in (("distributed_dense_coalesce", "distributed_resident_overlap"),
+                                   ("distributed_early_offload", "distributed_resident_overlap"),
+                                   ("distributed_split_expert_swap", "distributed_resident_overlap"),
                                    ("distributed_w13_wave_overlap", "distributed_owner_epilogue")):
             value = getattr(advanced, option)
             if not isinstance(value, bool):
