@@ -153,7 +153,6 @@ class PipelineSwapRuntime:
         self._staging_arenas: List[Optional[_StagingArena]] = [None, None]
         self._packed_ready_events: Dict[int, Any] = {}
         self._packed_offload_events: Dict[int, Any] = {}
-        self._packed_reuse_events: Dict[int, Any] = {}
         self._pending_packed_transfer = None
         self._packed_tail_event: Optional[Any] = None
         self._packed_device_views: Dict[Any, Any] = {}
@@ -368,7 +367,8 @@ class PipelineSwapRuntime:
             before_prefetch_wait: Optional independent device work before the
                 compute stream waits for a packed batch.
             split_copies: Use separate packed copy streams and wait for staging
-                only in batches that transfer state.
+                only in batches that transfer state. Empty batches do not delay
+                submitting the next transfer into a shared arena.
 
         Raises:
             RuntimeError: If the completion protocol would reuse live staging
@@ -385,7 +385,7 @@ class PipelineSwapRuntime:
 
         submitted = set()
         finished = set()
-        previous_batches = [None, None]
+        transfers: Dict[int, Tuple[int, Optional[int], Optional[int]]] = {}
         next_completion = 0
 
         def submit_completion(completed_index: int) -> None:
@@ -400,13 +400,9 @@ class PipelineSwapRuntime:
                     f"Delayed optimizer pipeline completed unknown batch {completed_index}."
                 )
             self.refresh_swappable_slots(batch_lists[completed_index])
-            if has_packed_state:
-                next_index = completed_index + 2
-                self.enqueue_packed_offload_prefetch(
-                    completed_index,
-                    next_index if next_index < len(batch_lists) else None,
-                    completed_index % 2,
-                )
+            if completed_index in transfers:
+                staging_index, _, next_index = transfers[completed_index]
+                self.enqueue_packed_offload_prefetch(completed_index, next_index, staging_index)
             submitted.add(completed_index)
             next_completion += 1
 
@@ -424,29 +420,35 @@ class PipelineSwapRuntime:
         try:
             self._split_packed_copies = split_copies
             self.begin_packed_step(batch_lists)
-            self.enqueue_packed_prefetch(0, 0)
-            if len(batch_lists) > 1:
-                self.enqueue_packed_prefetch(1, 1)
+            transfer_indices = list(range(len(batch_lists)))
+            if split_copies:
+                transfer_indices = [i for i in transfer_indices if self._packed_batch_plans[i].regions]
+            for pos, index in enumerate(transfer_indices):
+                previous_index = transfer_indices[pos - 2] if pos >= 2 else None
+                next_index = transfer_indices[pos + 2] if pos + 2 < len(transfer_indices) else None
+                transfers[index] = (pos % 2, previous_index, next_index)
+            for staging_index, batch_index in enumerate(transfer_indices[:2]):
+                self.enqueue_packed_prefetch(batch_index, staging_index)
 
             for batch_index, batch in enumerate(batch_lists):
-                staging_index = batch_index % 2
-                if batch_index >= 2 and batch_index - 2 not in submitted:
+                transfer = transfers.get(batch_index)
+                completed_index = transfer[1] if transfer is not None else None
+                if completed_index is not None and completed_index not in submitted:
                     raise RuntimeError(
                         "Delayed optimizer pipeline retained a swap batch for more "
                         "than two staging windows."
                     )
                 if before_prefetch_wait is not None:
                     before_prefetch_wait(batch_index)
-                if not split_copies or self._packed_batch_plans[batch_index].regions:
+                if transfer is not None:
+                    staging_index = transfer[0]
                     self.wait_packed_prefetch(batch_index, staging_index)
-                    completed_index = previous_batches[staging_index]
                     if completed_index is not None:
                         if not split_copies:
                             self.wait_packed_offload(completed_index)
                         self.finish_packed_offload(completed_index)
                         finished.add(completed_index)
                     self.activate_packed_batch(batch_index, staging_index)
-                    previous_batches[staging_index] = batch_index
                 consume_batch(batch_index, batch, step_context, submit_completion)
 
             finish_pipeline(step_context, submit_completion)
@@ -1179,8 +1181,6 @@ class PipelineSwapRuntime:
 
     def enqueue_packed_prefetch(self, batch_index: int, staging_index: int, reuse_event: Any = None) -> None:
         """Enqueue one packed H2D and record its ready event."""
-        if self._split_packed_copies and not self._packed_batch_plans[batch_index].regions:
-            return
         copy_stream = self._get_copy_stream()
         with self.stream_context(copy_stream):
             self.wait_event(reuse_event, copy_stream)
@@ -1232,12 +1232,8 @@ class PipelineSwapRuntime:
         """Offload released state before reuse of the same staging arena."""
         if self._split_packed_copies:
             reuse_event = self._enqueue_packed_d2h(batch_index, staging_index)
-            if reuse_event is not None:
-                self._packed_reuse_events[staging_index] = reuse_event
             if next_index is not None:
-                self.enqueue_packed_prefetch(
-                    next_index, staging_index, self._packed_reuse_events.get(staging_index),
-                )
+                self.enqueue_packed_prefetch(next_index, staging_index, reuse_event)
             return
 
         copy_stream = self._get_copy_stream()
@@ -1261,8 +1257,6 @@ class PipelineSwapRuntime:
     def _enqueue_packed_d2h(self, batch_index: int, staging_index: int) -> Any:
         """Send a nonempty batch back on the independent offload stream."""
         regions = self._packed_batch_plans[batch_index].regions
-        if not regions:
-            return None
         if self._packed_offload_stream is None:
             self._packed_offload_stream = self.new_stream()
         stream = self._packed_offload_stream
@@ -1333,7 +1327,6 @@ class PipelineSwapRuntime:
         self._packed_batch_plans = []
         self._packed_ready_events = {}
         self._packed_offload_events = {}
-        self._packed_reuse_events = {}
         self._packed_tail_event = None
 
     @staticmethod
