@@ -236,7 +236,10 @@ class _DistributedMuonRun:
         if (optimizer.distributed_owner_return_same_stream and optimizer.distributed_paired_exchange
                 and plan.size == 2 and plan.contiguous_shards and plan.owned):
             # The paired exchange returns local NS views for owned indices and HCCL views for the peers.
-            optimizer._apply_owner_updates(weights, updates, plan.shapes, group, current_stream_owners=plan.owned)
+            optimizer._apply_owner_updates(
+                weights, updates, plan.shapes, group, current_stream_owners=plan.owned,
+                allow_strided_local=optimizer.distributed_strided_owner_return,
+            )
         else:
             optimizer._apply_owner_updates(weights, updates, plan.shapes, group)
 
@@ -288,6 +291,7 @@ _MUON_ADVANCED_DEFAULTS: Dict[str, Any] = {
     "distributed_reuse_w13_input": False,
     "distributed_owner_return_same_stream": False,
     "local_expert_fused_ns": False,
+    "distributed_strided_owner_return": False,
 }
 
 
@@ -318,6 +322,7 @@ class _MuonAdvancedOptions:
     distributed_reuse_w13_input: bool
     distributed_owner_return_same_stream: bool
     local_expert_fused_ns: bool
+    distributed_strided_owner_return: bool
 
 
 def _resolve_muon_advanced_options(options: Dict[str, Any]) -> _MuonAdvancedOptions:
@@ -552,6 +557,8 @@ class Muon(BaseDistributedOptimizer):
                 and distributed_paired_exchange.
             local_expert_fused_ns: Apply A3 complete-expert batches using fused NS and
                 writeback. Requires a HyperMulticore backend with support for these batches.
+            distributed_strided_owner_return: Apply aligned local expert slices in their
+                native layout. Requires distributed_owner_return_same_stream and a matching adapter.
             distributed_paired_exchange: Combine peer dispatch and return for supported two-rank
                 contiguous expert shard plans. Requires a matching HyperMulticore build.
             distributed_owner_policy: "size" uses the original size-based owner assignment.
@@ -609,6 +616,7 @@ class Muon(BaseDistributedOptimizer):
                                    ("distributed_split_swap_copies", "distributed_resident_overlap"),
                                    ("distributed_reuse_w13_input", "distributed_owner_epilogue"),
                                    ("distributed_owner_return_same_stream", "distributed_owner_epilogue"),
+                                   ("distributed_strided_owner_return", "distributed_owner_return_same_stream"),
                                    ("distributed_w13_wave_overlap", "distributed_owner_epilogue")):
             value = getattr(advanced, option)
             if not isinstance(value, bool):
@@ -2055,7 +2063,11 @@ class Muon(BaseDistributedOptimizer):
         self._update_local_shards(all_local_params, all_update_shards, group)
 
     @staticmethod
-    def _apply_owner_updates(weights, updates, shapes, group, *, current_stream_owners: Sequence[int] = ()) -> None:
+    def _apply_owner_updates(
+            weights, updates, shapes, group, *,
+            current_stream_owners: Sequence[int] = (),
+            allow_strided_local: bool = False,
+    ) -> None:
         """Apply each owner result with its full matrix scale on the destination rank."""
         from hyper_multicore.experimental import apply_muon_update_
 
@@ -2067,7 +2079,10 @@ class Muon(BaseDistributedOptimizer):
             scale = _muon_scale_for_shape(shape, group["matched_adamw_rms"], group["zero_rms_scale_mode"])
             if inline_lr:
                 scale *= -lr
-            if index in current_stream_owners:
+            if index in current_stream_owners and allow_strided_local:
+                apply_muon_update_(weight, update, scale, decay, alpha,
+                                   update_on_current_stream=True, allow_strided_update=True)
+            elif index in current_stream_owners:
                 apply_muon_update_(weight, update, scale, decay, alpha, update_on_current_stream=True)
             else:
                 apply_muon_update_(weight, update, scale, decay, alpha)

@@ -84,7 +84,8 @@ def test_build_shard_metadata_updates_existing_record():
     assert latest_meta.stage_metas[0].split_sizes == (3,)
 
 
-def test_owner_epilogue_keeps_peer_stream_protection():
+@pytest.mark.parametrize("strided", [False, True])
+def test_owner_epilogue_keeps_peer_stream_protection(strided):
     """Only NS results produced by the local owner may use same-stream lifetime."""
     writeback = MagicMock()
     experimental = SimpleNamespace(apply_muon_update_=writeback)
@@ -93,11 +94,16 @@ def test_owner_epilogue_keeps_peer_stream_protection():
                  matched_adamw_rms=0.0, zero_rms_scale_mode="use_lr")
 
     with patch.dict("sys.modules", {"hyper_multicore.experimental": experimental}):
-        Muon._apply_owner_updates(weights, updates, [(4, 8), (4, 8)], group, current_stream_owners=(1,))
+        Muon._apply_owner_updates(
+            weights, updates, [(4, 8), (4, 8)], group, current_stream_owners=(1,), allow_strided_local=strided,
+        )
 
+    local_options = {"update_on_current_stream": True}
+    if strided:
+        local_options["allow_strided_update"] = True
     assert writeback.call_args_list == [
         call(weights[0], updates[0], 1.0, 1.0, -0.125),
-        call(weights[1], updates[1], 1.0, 1.0, -0.125, update_on_current_stream=True),
+        call(weights[1], updates[1], 1.0, 1.0, -0.125, **local_options),
     ]
 
 
