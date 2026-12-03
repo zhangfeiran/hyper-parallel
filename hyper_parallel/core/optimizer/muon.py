@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache, partial
 from itertools import chain, groupby
 import logging
-from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Deque, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.distributed as dist
@@ -49,6 +49,9 @@ from hyper_parallel.core.optimizer.muon_shard import (
 )
 
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from hyper_multicore.experimental import MuonShardPlan
 
 # Legacy: single-coefficient quintic NS (Keller Jordan / Moonlight).
 # Same (a, b, c) applied every step; typically 5 steps.
@@ -121,6 +124,18 @@ class _BroadcastShardBatch:
     works: List[dist.Work]
 
 
+@dataclass(frozen=True)
+class _DistributedExpertWavePlan:
+    """The transport sees two independent expert waves for each optimizer parameter."""
+
+    transport: "MuonShardPlan"
+
+    @property
+    def group(self) -> dist.ProcessGroup:
+        """Return the shard group of the transport plan."""
+        return self.transport.group
+
+
 class _DistributedMuonRun:
     """Bind optimizer math and replica completion to the HMC owner pipeline."""
 
@@ -137,9 +152,23 @@ class _DistributedMuonRun:
         group = optimizer.param_groups[batch.group_idx]
         inputs = optimizer._update_muon_momentum(group, batch.params)
         shards = build_pad_ns_inputs(batch.params, inputs, optimizer._param_shard_metadata, fallback_dtype=torch.bfloat16)
-        owned = [batch.params[i] for i in plan.owned]
+        split_experts = isinstance(plan, _DistributedExpertWavePlan)
+        if split_experts:
+            shards = [wave for shard in shards for wave in shard.chunk(2, dim=0)]
+            plan = plan.transport
+        owned = [] if split_experts else [batch.params[i] for i in plan.owned]
 
         def compute(matrices):
+            if split_experts:
+                # The existing A3 W13 path already runs each four-expert wave separately.
+                # Import the optional backend only on its eligible device path.
+                from hyper_multicore import newton_schulz
+
+                scale = compute_muon_slice_scale(matrices[0], group["matched_adamw_rms"], group["zero_rms_scale_mode"])
+                if group["apply_lr_in_update"]:
+                    scale *= -group["lr"]
+                return [newton_schulz(matrix.contiguous(), coefficients=_NS_ASYM5_COEFFS,
+                                      epsilon=group["ns_epsilon"]).mul_(scale) for matrix in matrices]
             updates = optimizer._compute_shard_updates(dict(zip(owned, matrices)), group, plan.size)
             return [updates[p] for p in owned]
 
@@ -147,6 +176,8 @@ class _DistributedMuonRun:
             if self.local_window is not None:
                 self.local_window(batch.group_idx)
             weights = [to_local_if_dtensor(p.data) for p in batch.params]
+            if split_experts:
+                weights = [wave for weight in weights for wave in weight.chunk(2, dim=0)]
             optimizer._update_local_shards(weights, updates, group)
             if batch.last_in_assignment and batch.assignment.is_replicated:
                 self.broadcaster.flush_group(batch.assignment)
@@ -223,8 +254,9 @@ def _resolve_ns_coefficients(
     raise ValueError(f"ns_variant must be 'legacy', 'asym5', or 'custom', got {ns_variant!r}")
 
 
+_HMC_W13_SHAPE = (8, 2816, 4096)
 _HMC_ASYM5_SHAPES = frozenset({
-    (8, 2816, 4096), (8, 4096, 1408), (16, 4096, 1408), (24, 4096, 1408),
+    _HMC_W13_SHAPE, (8, 4096, 1408), (16, 4096, 1408), (24, 4096, 1408),
     (12288, 4096), (4096, 12288), (10944, 4096),
 })
 
@@ -360,6 +392,7 @@ class Muon(BaseDistributedOptimizer):
                 "balanced" reassigns existing NS batches by estimated compute and caps the
                 largest owner's payload at its original size. Only applies to distributed MegaMuon
                 with built-in NS and no model-provided matrix transforms. Use the same policy on all ranks.
+                On supported A3 W13 tails it can distribute independent four-expert waves.
             overlap_shard_comm: Overlap Muon computation with shard all-gather
                 and update broadcast on a single CUDA or NPU shard axis.
                 Distribute independent local batches evenly across communication
@@ -726,7 +759,12 @@ class Muon(BaseDistributedOptimizer):
             return None
         pg = batch.assignment.shard_pgs[0]
         policy = self.distributed_owner_policy
-        key = (pg, batch.group_idx, tuple(batch.params), policy)
+        group = self.param_groups[batch.group_idx]
+        redistribute = (policy == "balanced" and self.reshape_fn is None and self.ns_transform_fn is None
+                        and self.zeropower_fn is None)
+        allow_expert_waves = (redistribute and group["ns_variant"] == "asym5" and group["ns_steps"] == 5
+                              and group["ns_epsilon"] == 1e-10)
+        key = (pg, batch.group_idx, tuple(batch.params), policy, allow_expert_waves)
         if key in self._distributed_plans:
             return self._distributed_plans[key]
         from hyper_multicore.experimental import MuonShardPlan
@@ -752,11 +790,21 @@ class Muon(BaseDistributedOptimizer):
             coords = self._shard_compute_coord[batch.group_idx]
             owners = [coords.get(indices[p], (0,))[0] for p in batch.params]
             shapes = [tuple(p.shape) for p in batch.params]
-            if (policy == "balanced" and self.reshape_fn is None and self.ns_transform_fn is None
-                    and self.zeropower_fn is None):
-                matrix_shapes = [self._shape_to_core_shape(shape) for shape in shapes]
-                owners = balance_shard_compute_owners(shapes, matrix_shapes, owners, size)
-            plan = MuonShardPlan(pg, shapes, owners, axes)
+            unique_owners = set(owners)
+            if (allow_expert_waves and 2 * len(owners) <= size and len(unique_owners) == len(owners)
+                    and 0 not in axes and all(shape == _HMC_W13_SHAPE for shape in shapes)
+                    and _supports_hmc_muon(device)):
+                idle = (rank for rank in range(size) if rank not in unique_owners)
+                wave_owners = [rank for owner in owners for rank in (owner, next(idle))]
+                wave_shape = (_HMC_W13_SHAPE[0] // 2, *_HMC_W13_SHAPE[1:])
+                transport = MuonShardPlan(pg, [wave_shape] * len(wave_owners), wave_owners,
+                                          [axis for axis in axes for _ in range(2)])
+                plan = _DistributedExpertWavePlan(transport)
+            else:
+                if redistribute:
+                    matrix_shapes = [self._shape_to_core_shape(shape) for shape in shapes]
+                    owners = balance_shard_compute_owners(shapes, matrix_shapes, owners, size)
+                plan = MuonShardPlan(pg, shapes, owners, axes)
         self._distributed_plans[key] = plan
         return plan
 

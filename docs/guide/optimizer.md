@@ -301,5 +301,8 @@ automatically. Equal nonempty single-axis NPU shards use their own process group
 and can move an entire batch to another compute owner. It preserves the existing NS call groups and caps
 the largest owner's BF16 payload at the size-based plan's maximum. Use the same policy on all ranks.
 The default `"size"` and calls with custom NS or matrix transforms use the original owners.
+With the validated A3 W13 layout, the same policy can send the two four-expert waves of one matrix
+batch to separate ranks when a tail leaves enough compute owners idle. Momentum is still updated once,
+and the two returned updates are applied to disjoint slices of the same local parameter.
 Uneven and multi-axis layouts use the existing fallback. Packed swap preserves the pipeline across partitions.
 Install an HMC wheel exporting `experimental.DistributedMegaMuon` and `experimental.MuonShardPlan`.
