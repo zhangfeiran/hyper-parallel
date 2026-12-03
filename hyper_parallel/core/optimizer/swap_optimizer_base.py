@@ -342,6 +342,8 @@ class PipelineSwapRuntime:
             step_context: Any,
             consume_batch: Callable[[int, List[UpdateUnit], Any, Callable[[int], None]], None],
             finish_pipeline: Callable[[Any, Callable[[int], None]], None],
+            *,
+            before_prefetch_wait: Optional[Callable[[int], None]] = None,
     ) -> None:
         """Run a packed or zero-transfer pipeline whose compute may outlive one batch.
 
@@ -359,6 +361,8 @@ class PipelineSwapRuntime:
                 report completed batch indices through the supplied callback.
             finish_pipeline: Flush family-specific work and report the remaining
                 completed batch indices through the supplied callback.
+            before_prefetch_wait: Optional independent device work before the
+                compute stream waits for a packed batch.
 
         Raises:
             RuntimeError: If the completion protocol would reuse live staging
@@ -423,6 +427,8 @@ class PipelineSwapRuntime:
                         "Delayed optimizer pipeline retained a swap batch for more "
                         "than two staging windows."
                     )
+                if before_prefetch_wait is not None:
+                    before_prefetch_wait(batch_index)
                 self.wait_packed_prefetch(batch_index, staging_index)
                 completed_index = batch_index - 2
                 if completed_index >= 0:

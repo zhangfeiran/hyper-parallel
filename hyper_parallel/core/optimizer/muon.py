@@ -160,6 +160,9 @@ class _DistributedMuonRun:
             shards = [wave for shard in shards for wave in shard.chunk(2, dim=0)]
             plan = plan.transport
         owned = [] if split_experts else [batch.params[i] for i in plan.owned]
+        # A contiguous owner plan returns the original BF16 values without any
+        # further optimizer transforms. Scale once at each destination's writeback.
+        owner_epilogue = optimizer.distributed_owner_epilogue and plan.contiguous_shards
 
         def compute(matrices):
             if split_experts:
@@ -174,7 +177,8 @@ class _DistributedMuonRun:
                                       epsilon=group["ns_epsilon"]).mul_(scale) for matrix in matrices]
             if getattr(plan, "contiguous_shards", False):
                 updates = optimizer._compute_shard_updates(dict(zip(owned, matrices)), group, plan.size,
-                                                           return_owner_outputs=True)
+                                                           return_owner_outputs=True,
+                                                           scale_owner_outputs=not owner_epilogue)
             else:
                 updates = optimizer._compute_shard_updates(dict(zip(owned, matrices)), group, plan.size)
             return [updates[p] for p in owned]
@@ -185,7 +189,10 @@ class _DistributedMuonRun:
             weights = [to_local_if_dtensor(p.data) for p in batch.params]
             if split_experts:
                 weights = [wave for weight in weights for wave in weight.chunk(2, dim=0)]
-            optimizer._update_local_shards(weights, updates, group)
+            if owner_epilogue:
+                optimizer._apply_owner_updates(weights, updates, plan.shapes, group)
+            else:
+                optimizer._update_local_shards(weights, updates, group)
             if batch.last_in_assignment and batch.assignment.is_replicated:
                 self.broadcaster.flush_group(batch.assignment)
 
@@ -207,6 +214,8 @@ _MUON_ADVANCED_DEFAULTS: Dict[str, Any] = {
     "dense_shard_return": False,
     "distributed_owner_policy": "size",
     "distributed_paired_exchange": False,
+    "distributed_owner_epilogue": False,
+    "distributed_resident_overlap": False,
 }
 
 
@@ -227,6 +236,8 @@ class _MuonAdvancedOptions:
     dense_shard_return: bool
     distributed_owner_policy: str
     distributed_paired_exchange: bool
+    distributed_owner_epilogue: bool
+    distributed_resident_overlap: bool
 
 
 def _resolve_muon_advanced_options(options: Dict[str, Any]) -> _MuonAdvancedOptions:
@@ -376,9 +387,12 @@ def compute_muon_slice_scale(
         zero_rms_scale_mode: str = "zero",
 ) -> float:
     """Compute Muon scale from the logical matrix dims of a reshaped slice."""
+    return _muon_scale_for_shape(tuple(slice_tensor.shape), matched_adamw_rms, zero_rms_scale_mode)
+
+
+def _muon_scale_for_shape(shape, matched_adamw_rms, zero_rms_scale_mode):
     if not matched_adamw_rms:
         return 1.0 if zero_rms_scale_mode == "use_lr" else 0.0
-    shape = tuple(slice_tensor.shape)
     if len(shape) == 3 and shape[1] == 1:
         logical_dims = (shape[0], shape[2])
     else:
@@ -435,6 +449,9 @@ class Muon(BaseDistributedOptimizer):
             post_update_fn: Optional callback applied after a parameter update.
             dense_shard_return: Exchange only the local row updates for eligible world-size
                 NPU shard groups in the overlapping pipeline. Other layouts use broadcast.
+            distributed_owner_epilogue: Fuse update scaling and parameter writeback for contiguous owner returns.
+            distributed_resident_overlap: Schedule independent resident dense owner work during expert state transfers
+                for the supported A3 packed geometry.
             distributed_paired_exchange: Combine peer dispatch and return for supported two-rank
                 contiguous expert shard plans. Requires a matching HyperMulticore build.
             distributed_owner_policy: "size" uses the original size-based owner assignment.
@@ -471,6 +488,16 @@ class Muon(BaseDistributedOptimizer):
         if advanced.distributed_paired_exchange and compute_backend != "distributed_mega_muon":
             raise ValueError("distributed_paired_exchange requires distributed_mega_muon")
         self.distributed_paired_exchange = advanced.distributed_paired_exchange
+        if not isinstance(advanced.distributed_owner_epilogue, bool):
+            raise TypeError("distributed_owner_epilogue must be a bool")
+        if advanced.distributed_owner_epilogue and compute_backend != "distributed_mega_muon":
+            raise ValueError("distributed_owner_epilogue requires distributed_mega_muon")
+        self.distributed_owner_epilogue = advanced.distributed_owner_epilogue
+        if not isinstance(advanced.distributed_resident_overlap, bool):
+            raise TypeError("distributed_resident_overlap must be a bool")
+        if advanced.distributed_resident_overlap and compute_backend != "distributed_mega_muon":
+            raise ValueError("distributed_resident_overlap requires distributed_mega_muon")
+        self.distributed_resident_overlap = advanced.distributed_resident_overlap
         if advanced.distributed_owner_policy not in ("size", "balanced"):
             raise ValueError("distributed_owner_policy must be 'size' or 'balanced'")
         if advanced.distributed_owner_policy != "size" and compute_backend != "distributed_mega_muon":
@@ -1326,6 +1353,7 @@ class Muon(BaseDistributedOptimizer):
             shard_size: int,
             *,
             return_owner_outputs: bool = False,
+            scale_owner_outputs: bool = True,
     ) -> Dict[torch.nn.Parameter, torch.Tensor]:
         """Use the same NS shape groups for serial and overlapping shard batches."""
         my_updates: Dict[torch.nn.Parameter, torch.Tensor] = {}
@@ -1334,7 +1362,10 @@ class Muon(BaseDistributedOptimizer):
                 if return_owner_outputs:
                     # The transport can pack fresh NS results directly. No reshape callback is active.
                     matrices = [gathered_inputs[p] for p in batch]
-                    my_updates.update(zip(batch, self._scaled_ns_outputs(matrices, group)))
+                    outputs = self._plain_ns_outputs(matrices, group)
+                    if scale_owner_outputs:
+                        self._scale_ns_outputs(outputs, group)
+                    my_updates.update(zip(batch, outputs))
                 else:
                     my_updates.update(self._compute_batched_ns_updates(batch, gathered_inputs, group))
         return my_updates
@@ -1635,16 +1666,18 @@ class Muon(BaseDistributedOptimizer):
             return self._compute_batched_ns_updates_fast(p_list, ns_inputs, group, no_shard)
         return self._compute_batched_ns_updates_with_transform(p_list, ns_inputs, group, no_shard)
 
-    def _scaled_ns_outputs(self, matrices, group):
-        updates = self._compute_batched_ns_outputs_for_tensors(
+    def _plain_ns_outputs(self, matrices, group):
+        return self._compute_batched_ns_outputs_for_tensors(
             matrices, group["ns_steps"], group["ns_variant"], group["ns_coefficients"], group["ns_epsilon"]
         )
+
+    @staticmethod
+    def _scale_ns_outputs(updates, group):
         for update in updates:
             scale = compute_muon_slice_scale(update, group["matched_adamw_rms"], group["zero_rms_scale_mode"])
             if group["apply_lr_in_update"]:
                 scale *= -group["lr"]
             update.mul_(scale)
-        return updates
 
     def _compute_batched_ns_updates_fast(
             self,
@@ -1671,7 +1704,9 @@ class Muon(BaseDistributedOptimizer):
                     reshaped_input
                 )
         for tensor_list in state["reshape_groups"].values():
-            for reshaped_input, update in zip(tensor_list, self._scaled_ns_outputs(tensor_list, group)):
+            updates = self._plain_ns_outputs(tensor_list, group)
+            self._scale_ns_outputs(updates, group)
+            for reshaped_input, update in zip(tensor_list, updates):
                 reshaped_input.copy_(update.contiguous().view_as(reshaped_input))
 
         for param in p_list:
@@ -1849,6 +1884,21 @@ class Muon(BaseDistributedOptimizer):
                 all_update_shards.append(update_to_apply.view(local_param.shape))
 
         self._update_local_shards(all_local_params, all_update_shards, group)
+
+    @staticmethod
+    def _apply_owner_updates(weights, updates, shapes, group) -> None:
+        """Apply each owner result with its full matrix scale on the destination rank."""
+        from hyper_multicore.experimental import apply_muon_update_
+
+        lr = group["lr"]
+        decay = 1.0 - lr * group["weight_decay"]
+        inline_lr = group["apply_lr_in_update"]
+        alpha = 1.0 if inline_lr else -lr
+        for weight, update, shape in zip(weights, updates, shapes, strict=True):
+            scale = _muon_scale_for_shape(shape, group["matched_adamw_rms"], group["zero_rms_scale_mode"])
+            if inline_lr:
+                scale *= -lr
+            apply_muon_update_(weight, update, scale, decay, alpha)
 
     @staticmethod
     def _update_local_shards(all_local_params, all_update_shards, group) -> None:

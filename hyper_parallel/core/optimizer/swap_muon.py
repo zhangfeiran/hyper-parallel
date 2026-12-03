@@ -538,16 +538,62 @@ class MuonSwapAdapter(StateSwapAdapter):
             self,
             step_context["broadcaster"],
         )
+        windows = self._resident_dense_windows(batch_lists)
+        resident = _ResidentDenseMuon(pipeline, batch_lists, windows) if windows else None
         try:
-            self.runtime.run_delayed_pipeline(
-                batch_lists,
-                step_context,
-                pipeline.consume_batch,
-                pipeline.finish,
-            )
+            if resident is None:
+                self.runtime.run_delayed_pipeline(
+                    batch_lists, step_context, pipeline.consume_batch, pipeline.finish,
+                )
+            else:
+                self.runtime.run_delayed_packed_pipeline(
+                    batch_lists, step_context, resident.consume_batch, pipeline.finish,
+                    before_prefetch_wait=resident.run_window,
+                )
         except Exception:
-            pipeline.abort()
+            try:
+                if resident is not None:
+                    resident.pipeline.abort()
+            finally:
+                pipeline.abort()
             raise
+
+    def _resident_dense_windows(self, batches):
+        """Plan resident dense owner work from the rank-independent shard geometry."""
+        opt = self.optimizer
+        if (not getattr(opt, "distributed_resident_overlap", False) or opt.compute_backend != "distributed_mega_muon"
+                or opt.reshape_fn is not None or opt.zeropower_fn is not None or opt.ns_transform_fn is not None
+                or opt.post_update_fn is not None or len(batches) != 12
+                or not self.runtime.supports_packed_pipeline(batches)):
+            return {}
+        if any(not batch for batch in batches):
+            return {}
+        device = batches[0][0].logical_device
+        if device is None or not _supports_hmc_muon(device):
+            return {}
+
+        # HY106 partial residency has four transferred expert partitions,
+        # followed by resident W2 and dense work. The collective order comes
+        # from equal logical shards, independent of this rank's gradients.
+        for index, batch in enumerate(batches):
+            width = 2 if index < 6 else 32
+            exceeds_threshold = False
+            for unit in batch:
+                assignment = unit.hsdp_assign
+                if (assignment is None or assignment.is_replicated or not assignment.is_shard
+                        or len(assignment.shard_pgs) != 1 or dist.get_world_size(assignment.shard_pgs[0]) != width):
+                    return {}
+                for param in assignment.owned_params:
+                    if param.dtype != torch.float32 or opt._equal_shard_axis(param, width) is None:
+                        return {}
+                    exceeds_threshold |= param.numel() // width >= self.config.min_numel
+            if exceeds_threshold != (index < 4):
+                return {}
+        if any(slot.swappable for batch in batches[6:] for unit in batch for slot in unit.slots):
+            raise RuntimeError("Resident dense Muon partition unexpectedly contains swappable momentum")
+        # Arena 1 carries the fourth expert partition's D2H into its next
+        # wait point. Queue the final resident work while that transfer runs.
+        return {0: (6, 7), 2: (8, 9), 5: (10, 11)}
 
     def _supports_cross_partition_pipeline(
             self,
@@ -1104,6 +1150,36 @@ class _MuonCrossPartitionPipeline:
             self._distributed = None
         for device in self._devices:
             getattr(torch, device.type).synchronize(device)
+
+
+class _ResidentDenseMuon:
+    """Consume independent dense owner batches before selected packed waits."""
+
+    def __init__(self, expert, batches, windows):
+        self.expert = expert
+        self.pipeline = _MuonCrossPartitionPipeline(expert.adapter, expert.broadcaster)
+        self.batches = batches
+        self.windows = windows
+        self.resident = {index for window in windows.values() for index in window}
+        self.first_dense = min(self.resident)
+        self.last_window = max(windows)
+        self.completed = set()
+
+    def run_window(self, index):
+        for partition in self.windows.get(index, ()):
+            self.pipeline.consume_batch(partition, self.batches[partition], None, self.completed.add)
+        if index == self.last_window:
+            self.pipeline.finish(None, self.completed.add)
+
+    def consume_batch(self, index, units, step_context, report_completion):
+        if index not in self.resident:
+            self.expert.consume_batch(index, units, step_context, report_completion)
+            return
+        if index not in self.completed:
+            raise RuntimeError(f"Resident dense Muon partition {index} did not finish before its swap boundary")
+        if index == self.first_dense:
+            self.expert._flush_segment()
+        report_completion(index)
 
 
 def build_muon_swap_adapter(optimizer: Any, config: Any, runtime: Any) -> MuonSwapAdapter:
