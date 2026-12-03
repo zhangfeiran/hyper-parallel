@@ -546,13 +546,14 @@ class MuonSwapAdapter(StateSwapAdapter):
             self,
             step_context["broadcaster"],
         )
-        if windows:
+        if windows or self.optimizer.local_expert_fused_ns:
             pipeline.early_offload = self.optimizer.distributed_early_offload
         resident = _ResidentDenseMuon(pipeline, batch_lists, windows) if windows else None
         try:
             if resident is None:
                 self.runtime.run_delayed_pipeline(
                     batch_lists, step_context, pipeline.consume_batch, pipeline.finish,
+                    split_copies=self.optimizer.distributed_split_swap_copies,
                 )
             else:
                 self.runtime.run_delayed_packed_pipeline(
@@ -1001,8 +1002,11 @@ class _MuonCrossPartitionPipeline:
             for operation, key, unit, shard_batch in operations:
                 if operation == "serial":
                     self._flush_segment()
-                    self.adapter._run_unit(unit, self.broadcaster)
-                    self._complete_operation(batch_index)
+                    if self._can_release_local_state(batch_index, unit):
+                        self.adapter._run_unit(unit, self.broadcaster, partial(self._complete_operation, batch_index))
+                    else:
+                        self.adapter._run_unit(unit, self.broadcaster)
+                        self._complete_operation(batch_index)
                     continue
                 if self._active_key is not None and key != self._active_key:
                     self._flush_segment()
@@ -1011,6 +1015,18 @@ class _MuonCrossPartitionPipeline:
             self._mark_ready(batch_index)
         finally:
             self._report_completion = None
+
+    def _can_release_local_state(self, batch_index: int, unit: MuonSwapUnit) -> bool:
+        """Check whether a rank-local unit can offload once BF16 momentum input is produced."""
+        optimizer = self.optimizer
+        assignment = unit.hsdp_assign
+        return (
+            self.early_offload and optimizer.local_expert_fused_ns and self._remaining[batch_index] == 1
+            and assignment is not None and not assignment.is_shard and not assignment.is_replicated
+            and optimizer.momentum_update_fn is None and optimizer.zeropower_fn is None
+            and optimizer.reshape_fn is None and optimizer.ns_transform_fn is None and optimizer.post_update_fn is None
+            and any(slot.swappable for slot in unit.slots)
+        )
 
     def _plan_operations(
             self,

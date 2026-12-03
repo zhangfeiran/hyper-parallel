@@ -1163,6 +1163,27 @@ class TestMuonLogicalSchedule(unittest.TestCase):
             pipeline.consume_batch(0, [unit], None, lambda index: order.append(f"offload:{index}"))
         self.assertEqual(order, ["momentum", "collective", "momentum", "offload:0", "collective"])
 
+    def test_local_expert_partition_offloads_when_momentum_input_is_ready(self):
+        """Local NS work can overlap D2H once it owns independent BF16 inputs."""
+        param = torch.nn.Parameter(torch.ones(2, 2))
+        muon = _muon([param])
+        muon.local_expert_fused_ns = True
+        adapter = mock.Mock(optimizer=muon)
+        adapter._shard_pipeline_key.return_value = None
+        pipeline = _MuonCrossPartitionPipeline(adapter, mock.Mock(), early_offload=True)
+        assignment = SimpleNamespace(is_shard=False, is_replicated=False)
+        unit = SimpleNamespace(hsdp_assign=assignment, slots=[SimpleNamespace(swappable=True)])
+        order = []
+
+        def run_unit(_unit, _broadcaster, release_state):
+            order.append("momentum")
+            release_state()
+            order.append("newton_schulz")
+
+        adapter._run_unit.side_effect = run_unit
+        pipeline.consume_batch(0, [unit], None, lambda index: order.append(f"offload:{index}"))
+        self.assertEqual(order, ["momentum", "offload:0", "newton_schulz"])
+
     def test_cross_partition_pipeline_requires_a_delayed_hsdp_boundary(self):
         """Disabled delayed execution and local-work schedules keep the fallback path."""
         param = torch.nn.Parameter(torch.ones(2, 2))

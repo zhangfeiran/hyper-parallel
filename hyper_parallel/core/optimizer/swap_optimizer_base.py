@@ -560,10 +560,14 @@ class PipelineSwapRuntime:
             step_context: Any,
             consume_batch: Callable[[int, List[UpdateUnit], Any, Callable[[int], None]], None],
             finish_pipeline: Callable[[Any, Callable[[int], None]], None],
+            *,
+            split_copies: bool = False,
     ) -> None:
         """Dispatch delayed compute to the configured transfer backend."""
         if self._packed_enabled:
-            self.run_delayed_packed_pipeline(batches, step_context, consume_batch, finish_pipeline)
+            self.run_delayed_packed_pipeline(
+                batches, step_context, consume_batch, finish_pipeline, split_copies=split_copies,
+            )
             return
         self.run_delayed_per_tensor_pipeline(batches, step_context, consume_batch, finish_pipeline)
 
