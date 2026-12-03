@@ -182,8 +182,20 @@ class _DistributedMuonRun:
         # A contiguous owner plan returns the original BF16 values without any
         # further optimizer transforms. Scale once at each destination's writeback.
         owner_epilogue = optimizer.distributed_owner_epilogue and plan.contiguous_shards
+        reuse_w13 = (
+            optimizer.distributed_reuse_w13_input and owner_epilogue and not split_experts
+            and group["ns_variant"] == "asym5" and group["ns_steps"] == 5 and group["ns_epsilon"] == 1e-10
+            and len(owned) == 1 and tuple(owned[0].shape) == _HMC_W13_SHAPE
+            and _supports_hmc_muon(shards[0].device)
+        )
 
         def compute(matrices):
+            if reuse_w13:
+                # Contiguous exchange reconstructs each owner matrix into a private tensor.
+                from hyper_multicore import newton_schulz
+
+                return [newton_schulz(matrices[0], coefficients=_NS_ASYM5_COEFFS,
+                                      epsilon=group["ns_epsilon"], reuse_input=True)]
             if split_experts:
                 # The existing A3 W13 path already runs each four-expert wave separately.
                 # Import the optional backend only on its eligible device path.
@@ -263,6 +275,7 @@ _MUON_ADVANCED_DEFAULTS: Dict[str, Any] = {
     "distributed_early_offload": False,
     "distributed_split_expert_swap": False,
     "distributed_split_swap_copies": False,
+    "distributed_reuse_w13_input": False,
 }
 
 
@@ -290,6 +303,7 @@ class _MuonAdvancedOptions:
     distributed_early_offload: bool
     distributed_split_expert_swap: bool
     distributed_split_swap_copies: bool
+    distributed_reuse_w13_input: bool
 
 
 def _resolve_muon_advanced_options(options: Dict[str, Any]) -> _MuonAdvancedOptions:
@@ -516,6 +530,8 @@ class Muon(BaseDistributedOptimizer):
                 single HSDP assignments to limit the size of each packed staging arena.
             distributed_split_swap_copies: Run packed H2D and D2H on separate streams
                 with the same number of staging arenas. Requires distributed_resident_overlap.
+            distributed_reuse_w13_input: Reuse private owner input storage for eligible
+                A3 W13 NS results. Requires distributed_owner_epilogue and HyperMulticore support.
             distributed_paired_exchange: Combine peer dispatch and return for supported two-rank
                 contiguous expert shard plans. Requires a matching HyperMulticore build.
             distributed_owner_policy: "size" uses the original size-based owner assignment.
@@ -566,6 +582,7 @@ class Muon(BaseDistributedOptimizer):
                                    ("distributed_early_offload", "distributed_resident_overlap"),
                                    ("distributed_split_expert_swap", "distributed_resident_overlap"),
                                    ("distributed_split_swap_copies", "distributed_resident_overlap"),
+                                   ("distributed_reuse_w13_input", "distributed_owner_epilogue"),
                                    ("distributed_w13_wave_overlap", "distributed_owner_epilogue")):
             value = getattr(advanced, option)
             if not isinstance(value, bool):
