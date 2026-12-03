@@ -1072,6 +1072,45 @@ class TestMuonLogicalSchedule(unittest.TestCase):
         ])
         adapter._run_unit.assert_not_called()
 
+    def test_resident_dense_windows_require_the_same_logical_transfer_geometry(self):
+        """Use logical shard sizes even when local gradient slots are absent."""
+        device = torch.device("meta")
+        expert_group, dense_group = mock.sentinel.expert_group, mock.sentinel.dense_group
+        optimizer = SimpleNamespace(
+            compute_backend="distributed_mega_muon",
+            distributed_resident_overlap=True,
+            reshape_fn=None,
+            zeropower_fn=None,
+            ns_transform_fn=None,
+            post_update_fn=None,
+            _equal_shard_axis=lambda _param, _size: 1,
+        )
+        adapter = MuonSwapAdapter(optimizer, _swap_config(min_numel=23_068_673), mock.Mock())
+        adapter.runtime.supports_packed_pipeline.return_value = True
+        batches = []
+        for index in range(12):
+            if index < 4:
+                shape = (8, 2816, 4096)
+            elif index < 6:
+                shape = (8, 4096, 1408)
+            else:
+                shape = (12288, 4096)
+            group = expert_group if index < 6 else dense_group
+            assignment = SimpleNamespace(
+                is_replicated=False,
+                is_shard=True,
+                shard_pgs=(group,),
+                owned_params=[torch.empty(shape, device=device)],
+            )
+            batches.append([MuonSwapUnit([], [], (0, "hsdp", index, 0), 0, assignment, logical_device=device)])
+
+        with mock.patch("hyper_parallel.core.optimizer.swap_muon._supports_hmc_muon", return_value=True), \
+                mock.patch("hyper_parallel.core.optimizer.swap_muon.dist.get_world_size",
+                           side_effect=lambda group: 2 if group == expert_group else 32):
+            self.assertEqual(adapter._resident_dense_windows(batches), {0: (6, 7), 2: (8, 9), 5: (10, 11)})
+            batches[3][0].hsdp_assign.owned_params = [torch.empty((8, 4096, 1408), device=device)]
+            self.assertEqual(adapter._resident_dense_windows(batches), {})
+
     def test_cross_partition_pipeline_requires_a_delayed_hsdp_boundary(self):
         """Disabled delayed execution and local-work schedules keep the fallback path."""
         param = torch.nn.Parameter(torch.ones(2, 2))

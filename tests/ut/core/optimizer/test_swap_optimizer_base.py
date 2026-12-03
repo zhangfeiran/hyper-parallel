@@ -842,7 +842,7 @@ class TestSwapRuntimePackedPipeline(unittest.TestCase):
         self.assertEqual(runtime.calls[-1], "end")
 
     def test_delayed_pipeline_reuses_an_arena_only_after_completion(self):
-        """A one-batch compute delay still bounds residency to two arenas."""
+        """Place independent work after prefetch submission and before each wait."""
         runtime = self.runtime
         batches = self._batches(3)
 
@@ -858,6 +858,7 @@ class TestSwapRuntimePackedPipeline(unittest.TestCase):
             object(),
             _consume,
             lambda _context, complete: complete(2),
+            before_prefetch_wait=lambda index: runtime.calls.append(f"independent:{index}"),
         )
 
         self.assertEqual(runtime.finished, [0, 1, 2])
@@ -865,14 +866,17 @@ class TestSwapRuntimePackedPipeline(unittest.TestCase):
             "begin:3",
             "prefetch:0:0",
             "prefetch:1:1",
+            "independent:0",
             "wait_prefetch:0:0",
             "activate:0:0",
             "consume:0",
+            "independent:1",
             "wait_prefetch:1:1",
             "activate:1:1",
             "consume:1",
             "chain:0:2:0",
             "resume:1",
+            "independent:2",
             "wait_prefetch:2:0",
             "wait_offload:0",
             "finish_offload:0",

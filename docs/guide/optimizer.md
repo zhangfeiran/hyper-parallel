@@ -305,6 +305,13 @@ A pure W2 batch may grow from five to six parameters to remove exchanges. Each o
 With a HyperMulticore version supporting contiguous shards, the owner returns scaled W13/W2 outputs directly in local shard order.
 Set `distributed_paired_exchange=True` with the same value on all ranks to combine peer dispatch and return for contiguous two-rank plans. This option requires the matching HyperMulticore implementation and defaults to `False`.
 The default `"size"` and calls with custom NS or matrix transforms use the original owners.
+
+For the supported A3 EDP2/FSDP32 packed layout, `distributed_resident_overlap=True` runs independent
+resident dense owner batches before selected expert state waits. Eligibility uses equal shards and the
+partial-residency layout with four transferred expert partitions. Set the option consistently across ranks.
+`distributed_owner_epilogue=True` returns unscaled BF16 values for eligible contiguous owner batches and
+applies the full matrix scale during destination writeback using the matching HMC update operator.
+Both options default to `False`.
 With the validated A3 W13 layout, the same policy can send the two four-expert waves of one matrix
 batch to separate ranks when a tail leaves enough compute owners idle. Momentum is still updated once,
 and the two returned updates are applied to disjoint slices of the same local parameter.

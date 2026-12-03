@@ -261,4 +261,7 @@ all-to-all 将 BF16 更新发给持有对应本地分片的 NPU。此选项要�
 A3 EDP2 的等长专家分片使用内置 Muon 数学时，策略还会在同一 assignment 内将既有 owner 配对。纯 W2 可从每批 5 个扩为 6 个以减少收发，每个 owner 最多接收 3 个 W2。配套 HMC 支持连续分片布局时，owner 将缩放后的 W13/W2 更新按本地分片顺序直接返回。
 配套 HMC 支持两 rank 合并收发时，所有 rank 可传入 `distributed_paired_exchange=True`，让连续分片的 dispatch 和 return 共享一次 HCCL 交换。默认关闭。
 
+设置 `distributed_resident_overlap=True` 后，符合 A3 EDP2/FSDP32 packed 布局的稠密 owner 批次会在专家状态等待前执行。适用布局使用等长分片，并有四个实际搬运的专家分区。所有 rank 需使用相同选项。
+设置 `distributed_owner_epilogue=True` 后，符合条件的连续分片路径返回未缩放的 BF16 更新，由配套 HMC 写回算子按完整矩阵尺度计算。两项默认关闭。
+
 在已验证的 A3 W13 布局上，若尾批有足够空闲 owner，可把原本顺序执行的两个四专家组分配到不同 rank。优化器仍更新一次动量，并把两组结果写入本地参数互不重叠的切片。
