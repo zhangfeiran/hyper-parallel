@@ -368,7 +368,8 @@ class PipelineSwapRuntime:
                 compute stream waits for a packed batch.
             split_copies: Use separate packed copy streams and wait for staging
                 only in batches that transfer state. Empty batches do not delay
-                submitting the next transfer into a shared arena.
+                submitting the next transfer into a shared arena. Each arena
+                is sized for the largest regions assigned to that arena.
 
         Raises:
             RuntimeError: If the completion protocol would reuse live staging
@@ -420,9 +421,7 @@ class PipelineSwapRuntime:
         try:
             self._split_packed_copies = split_copies
             self.begin_packed_step(batch_lists)
-            transfer_indices = list(range(len(batch_lists)))
-            if split_copies:
-                transfer_indices = [i for i in transfer_indices if self._packed_batch_plans[i].regions]
+            transfer_indices = self._split_packed_transfer_indices() if split_copies else list(range(len(batch_lists)))
             for pos, index in enumerate(transfer_indices):
                 previous_index = transfer_indices[pos - 2] if pos >= 2 else None
                 next_index = transfer_indices[pos + 2] if pos + 2 < len(transfer_indices) else None
@@ -1153,8 +1152,12 @@ class PipelineSwapRuntime:
         swappable = (slot for slot in slots if slot.swappable)
         return next(swappable)
 
+    def _split_packed_transfer_indices(self) -> List[int]:
+        """Use the same nonempty batch sequence for allocation and staging reuse."""
+        return [index for index, plan in enumerate(self._packed_batch_plans) if plan.regions]
+
     def begin_packed_step(self, batches: Sequence[Sequence[UpdateUnit]]) -> None:
-        """Build batch transfer plans and materialize two raw staging buffers."""
+        """Build batch transfer plans and materialize the required staging arenas."""
         first_slot = self._first_swappable_slot(batches)
         # FSDP may leave gradient reductions/reshards queued on auxiliary
         # streams.  A current-stream event cannot cover those streams, so the
@@ -1162,9 +1165,16 @@ class PipelineSwapRuntime:
         getattr(torch, first_slot.device.type).synchronize(first_slot.device)
         self._packed_tail_event = None
         self._packed_batch_plans = [self._build_packed_batch_plan(batch) for batch in batches]
-        dtype_layouts, total_bytes, device = self._packed_layout(self._packed_batch_plans)
+        if self._split_packed_copies:
+            transfers = [self._packed_batch_plans[index] for index in self._split_packed_transfer_indices()]
+            layouts = [self._packed_layout(plans) if plans else None for plans in (transfers[::2], transfers[1::2])]
+        else:
+            layouts = [self._packed_layout(self._packed_batch_plans)] * 2
 
-        for staging_index in range(2):
+        for staging_index, layout in enumerate(layouts):
+            if layout is None:
+                continue
+            dtype_layouts, total_bytes, device = layout
             arena = self._materialize_staging_arena(staging_index, total_bytes, device)
             layout_signature = tuple(
                 (dtype, offset, num_bytes) for dtype, (offset, num_bytes) in dtype_layouts.items()

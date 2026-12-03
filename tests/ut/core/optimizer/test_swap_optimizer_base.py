@@ -2030,6 +2030,19 @@ class TestSwapRuntimePackedStep(unittest.TestCase):
         torch.testing.assert_close(second.cpu_tensor, torch.full((4,), 11.0))
         torch.testing.assert_close(last.cpu_tensor, torch.full((4,), 7.0))
 
+    def test_split_copies_size_each_arena_for_its_transfers(self):
+        """Empty batches never influence per-arena capacity or transfer parity."""
+        runtime = self.runtime
+        slots = [self._prepared_slot(torch.zeros(elements)) for elements in (2048, 256, 1024)]
+        runtime.prepare_packed_host(slots)
+        runtime._split_packed_copies = True
+        runtime.begin_packed_step([[_unit(slots[0])], [], [_unit(slots[1])], [_unit(slots[2])]])
+        try:
+            capacities = [arena.raw_buffer.untyped_storage().nbytes() for arena in runtime._staging_arenas]
+            self.assertEqual(capacities, [runtime._align_bytes(2048 * 4), runtime._align_bytes(256 * 4)])
+        finally:
+            runtime.end_packed_step()
+
     def test_end_packed_step_releases_arenas_and_step_local_state(self):
         """Teardown shrinks both arenas and clears every per-step mapping."""
         runtime = self.runtime
