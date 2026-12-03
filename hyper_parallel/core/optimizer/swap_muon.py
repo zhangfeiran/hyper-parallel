@@ -785,19 +785,7 @@ class MuonSwapAdapter(StateSwapAdapter):
             assignment = unit.hsdp_assign
             if assignment is None:
                 raise RuntimeError("Muon swap shard pipeline unit is missing its group assignment.")
-            shard_size = dist.get_world_size(assignment.shard_pgs[0])
-            batches = self.optimizer._split_into_memory_safe_batches(
-                assignment.owned_params,
-                shard_size,
-                shard_size,
-            )
-            for batch_index, params in enumerate(batches):
-                yield _ShardBatch(
-                    unit.group_index,
-                    assignment,
-                    params,
-                    batch_index == len(batches) - 1,
-                )
+            yield from self.optimizer._iter_shard_batches(((unit.group_index, assignment),))
 
     def _drain_local_batches(self, local_batches: Dict[Any, Any]) -> None:
         """Run local work left after the shard communication windows."""

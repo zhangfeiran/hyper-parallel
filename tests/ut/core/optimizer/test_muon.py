@@ -30,6 +30,7 @@ from hyper_parallel.core.optimizer.muon import (
     NSInputTransform,
     _NS_ASYM5_COEFFS,
     _NS_LEGACY_COEFFS,
+    _balanced_edp2_batch_sizes,
     zeropower_via_newtonschulz5,
 )
 from hyper_parallel.core.optimizer.muon_shard import (
@@ -623,6 +624,22 @@ def test_balance_shard_compute_owners_preserves_each_ns_batch():
     assert max(sum(rows * cols for (rows, cols), dest in zip(shapes, balanced) if dest == rank)
                for rank in range(4)) <= 2 * 32 * 96 + 48 * 48
     assert balanced == muon_shard.balance_shard_compute_owners(shapes, shapes, owners, 4)
+
+
+@pytest.mark.parametrize(("w13", "w2", "sizes", "expected"), [
+    (0, 12, (5, 5, 2), (4, 4, 4)),
+    (0, 6, (5, 1), (4, 2)),
+    (4, 4, (2, 3, 3), (2, 2, 4)),
+    (2, 4, (1, 5), (1, 5)),
+    (0, 10, (5, 5), (5, 5)),
+    (0, 9, (5, 4), (5, 4)),
+])
+def test_edp2_batches_pair_the_existing_owners_within_the_byte_limit(w13, w2, sizes, expected):
+    """Exercise full, mixed, partial and capped assignments without moving a parameter."""
+    shapes = ((8, 2816, 4096),) * w13 + ((8, 4096, 1408),) * w2
+    owners = tuple(index % 2 for index in range(len(shapes)))
+    assert _balanced_edp2_batch_sizes(shapes, owners, sizes) == expected
+    assert _balanced_edp2_batch_sizes(shapes, (0,) * len(shapes), sizes) == sizes
 
 
 def test_muon_distributed_owner_policy_requires_the_distributed_backend():

@@ -20,7 +20,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
-from itertools import chain, groupby
+from itertools import accumulate, chain, groupby
 import logging
 from typing import TYPE_CHECKING, Any, Deque, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -255,10 +255,41 @@ def _resolve_ns_coefficients(
 
 
 _HMC_W13_SHAPE = (8, 2816, 4096)
+_HMC_W2_SHAPE = (8, 4096, 1408)
 _HMC_ASYM5_SHAPES = frozenset({
-    _HMC_W13_SHAPE, (8, 4096, 1408), (16, 4096, 1408), (24, 4096, 1408),
+    _HMC_W13_SHAPE, _HMC_W2_SHAPE, (16, 4096, 1408), (24, 4096, 1408),
     (12288, 4096), (4096, 12288), (10944, 4096),
 })
+
+
+def _balanced_edp2_batch_sizes(shapes, owners, sizes):
+    """Pair the original owners within a contiguous A3 expert assignment."""
+    w13_count = shapes.count(_HMC_W13_SHAPE)
+    w2_count = len(shapes) - w13_count
+    if (not w2_count or w13_count % 2 or w2_count % 2
+            or shapes != (_HMC_W13_SHAPE,) * w13_count + (_HMC_W2_SHAPE,) * w2_count
+            or any(left == right for left, right in zip(owners[::2], owners[1::2]))):
+        return sizes
+    w13_batches = w13_count // 2
+    w2_batches = len(sizes) - w13_batches
+    if not 1 <= w2_batches <= w2_count // 2:
+        return sizes
+
+    # One W13 per owner preserves the four-expert compute waves. Up to three W2
+    # per owner use the validated B8/B16/B24 calls, all of which execute in eights.
+    pairs, extra = divmod(w2_count // 2, w2_batches)
+    if pairs + bool(extra) > 3:
+        return sizes
+    proposed = (2,) * w13_batches + (2 * (pairs + 1),) * extra + (2 * pairs,) * (w2_batches - extra)
+    stops = tuple(accumulate(sizes, initial=0))
+    w13_per_batch = [min(stop, w13_count) - min(start, w13_count) for start, stop in zip(stops, stops[1:])]
+    if any(count not in (0, 2) for count in w13_per_batch):
+        return sizes
+    # W13 has twice the BF16 payload of W2. Each candidate batch assigns half
+    # its payload to each rank, so the original total cap also bounds owner bytes.
+    capacity = max(count + size for count, size in zip(w13_per_batch, sizes))
+    largest = max(4 if w13_batches else 0, max(proposed[w13_batches:]))
+    return proposed if largest <= capacity else sizes
 
 
 @lru_cache(maxsize=16)
@@ -393,6 +424,7 @@ class Muon(BaseDistributedOptimizer):
                 largest owner's payload at its original size. Only applies to distributed MegaMuon
                 with built-in NS and no model-provided matrix transforms. Use the same policy on all ranks.
                 On supported A3 W13 tails it can distribute independent four-expert waves.
+                For paired EDP2 experts it can also balance W2 communication batch boundaries.
             overlap_shard_comm: Overlap Muon computation with shard all-gather
                 and update broadcast on a single CUDA or NPU shard axis.
                 Distribute independent local batches evenly across communication
@@ -482,6 +514,7 @@ class Muon(BaseDistributedOptimizer):
             self._param_shard_metadata = {}
             self._dense_return_plans = {}
             self._distributed_plans = {}
+            self._distributed_edp2_cuts = {}
         else:
             self._build_param_shard_metadata()
         if self.hsdp_replica_count is None:
@@ -737,9 +770,39 @@ class Muon(BaseDistributedOptimizer):
         """Keep the serial shard batch membership and replica flush boundaries."""
         for group_idx, assignment in assignments:
             shard_size = dist.get_world_size(assignment.shard_pgs[0])
-            batches = self._split_into_memory_safe_batches(assignment.owned_params, shard_size, shard_size)
+            params = assignment.owned_params
+            batches = self._split_into_memory_safe_batches(params, shard_size, shard_size)
+            if (shard_size == 2 and getattr(self, "distributed_owner_policy", "size") == "balanced" and len(batches) > 1
+                    and any(len(batch) % 2 for batch in batches)):
+                batches = self._balance_edp2_batches(group_idx, assignment, params, batches)
             for batch_idx, params in enumerate(batches):
                 yield _ShardBatch(group_idx, assignment, params, batch_idx == len(batches) - 1)
+
+    def _balance_edp2_batches(self, group_idx, assignment, params, batches):
+        """Keep residency and per-parameter owners fixed while balancing an expert assignment."""
+        group = self.param_groups[group_idx]
+        if (self.compute_backend != "distributed_mega_muon" or len(assignment.shard_pgs) != 1
+                or self.reshape_fn is not None or self.ns_transform_fn is not None or self.zeropower_fn is not None
+                or self.momentum_update_fn is not None or self.post_update_fn is not None
+                or group["ns_variant"] != "asym5" or group["ns_steps"] != 5 or group["ns_epsilon"] != 1e-10
+                or not _supports_hmc_muon(to_local_if_dtensor(params[0]).device)):
+            return batches
+        sizes = tuple(map(len, batches))
+        key = (assignment.shard_pgs[0], group_idx, tuple(params), sizes)
+        if key not in self._distributed_edp2_cuts:
+            shapes = tuple(tuple(p.shape) for p in params)
+            cuts = sizes
+            if (all(shape in (_HMC_W13_SHAPE, _HMC_W2_SHAPE) for shape in shapes)
+                    and all(p.dtype == torch.float32 and self._equal_shard_axis(p, 2) == 1 for p in params)):
+                coords = self._shard_compute_coord[group_idx]
+                owners = tuple(coords.get(r.index, (0,))[0] for r in assignment.owned_records)
+                cuts = _balanced_edp2_batch_sizes(shapes, owners, sizes)
+            self._distributed_edp2_cuts[key] = cuts
+        cuts = self._distributed_edp2_cuts[key]
+        if cuts == sizes:
+            return batches
+        stops = tuple(accumulate(cuts, initial=0))
+        return [params[start:stop] for start, stop in zip(stops, stops[1:])]
 
     def _prepare_shard_batch(
             self, batch: _ShardBatch, buffers: _ShardPipelineBuffers, while_gathering: Callable[[], None],
@@ -752,6 +815,19 @@ class Muon(BaseDistributedOptimizer):
                 buffer_cache=buffers.gather, fallback_dtype=torch.bfloat16,
                 owner_buffer_cache=buffers.owner, overlap_work=while_gathering,
             )
+
+    def _equal_shard_axis(self, param, size):
+        meta = self._param_shard_metadata.get(param)
+        if param.ndim < 2 or meta is None or len(meta.stage_metas) != 1:
+            return None
+        stage = meta.stage_metas[0]
+        dim = stage.tensor_dim % param.ndim
+        local = list(param.shape)
+        local[dim] //= size
+        if (param.numel() == 0 or stage.shard_size != size or param.shape[dim] % size
+                or stage.split_sizes != (local[dim],) * size or tuple(local) != meta.local_shape):
+            return None
+        return dim
 
     def _distributed_shard_plan(self, batch, device):
         """Route equal shards using the selected deterministic owner assignment."""
@@ -770,22 +846,9 @@ class Muon(BaseDistributedOptimizer):
         from hyper_multicore.experimental import MuonShardPlan
 
         size = dist.get_world_size(pg)
-        axes = []
-        for param in batch.params:
-            meta = self._param_shard_metadata.get(param)
-            if param.ndim < 2 or meta is None or len(meta.stage_metas) != 1:
-                break
-            stage = meta.stage_metas[0]
-            dim = stage.tensor_dim % param.ndim
-            local = list(param.shape)
-            local[dim] //= size
-            if (param.numel() == 0 or stage.shard_size != size
-                    or param.shape[dim] % size or stage.split_sizes != (local[dim],) * size
-                    or tuple(local) != meta.local_shape):
-                break
-            axes.append(dim)
+        axes = [self._equal_shard_axis(param, size) for param in batch.params]
         plan = None
-        if axes and len(axes) == len(batch.params):
+        if axes and None not in axes:
             indices = {r.param: r.index for r in batch.assignment.owned_records}
             coords = self._shard_compute_coord[batch.group_idx]
             owners = [coords.get(indices[p], (0,))[0] for p in batch.params]
@@ -1771,6 +1834,7 @@ class Muon(BaseDistributedOptimizer):
     def _build_param_shard_metadata(self) -> None:
         """Build shard metadata once during optimizer init."""
         self._distributed_plans = {}
+        self._distributed_edp2_cuts = {}
         self._dense_return_plans: Dict[Tuple[torch.nn.Parameter, ...], Optional[DenseShardReturnPlan]] = {}
         self._param_shard_metadata: Dict[torch.nn.Parameter, ParamShardMeta] = {}
 
