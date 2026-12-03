@@ -227,13 +227,18 @@ class _DistributedMuonRun:
             return [newton_schulz(matrix, coefficients=_NS_ASYM5_COEFFS, epsilon=group["ns_epsilon"])
                     for matrix in matrices]
 
+        def apply(updates, destinations, last_wave):
+            if last_wave and self.local_window is not None:
+                self.local_window(batch.group_idx)
+            self.optimizer._apply_owner_updates(destinations, updates, transport.shapes, group)
+
         weights = [to_local_if_dtensor(param.data) for param in batch.params]
-        for start in range(0, _HMC_W13_SHAPE[0], _HMC_W13_WAVE_SHAPE[0]):
-            wave_size = _HMC_W13_WAVE_SHAPE[0]
+        wave_size = _HMC_W13_WAVE_SHAPE[0]
+        for start in (0, wave_size):
             inputs = [shard.narrow(0, start, wave_size) for shard in shards]
             destinations = [weight.narrow(0, start, wave_size) for weight in weights]
-            apply = partial(self.optimizer._apply_owner_updates, destinations, shapes=transport.shapes, group=group)
-            self.engine.submit(transport, inputs, compute=compute, apply=apply,
+            apply_wave = partial(apply, destinations=destinations, last_wave=start == wave_size)
+            self.engine.submit(transport, inputs, compute=compute, apply=apply_wave,
                                during_first_gather=first_work if start == 0 else None)
 
 
