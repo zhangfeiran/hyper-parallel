@@ -995,7 +995,7 @@ class TestMuonLogicalSchedule(unittest.TestCase):
         """The next partition's gather drives the previous partition's NS."""
         trace = []
         assignment = SimpleNamespace(shard_pgs=(mock.sentinel.shard_group,), is_replicated=False)
-        optimizer = SimpleNamespace(param_groups=[{}])
+        optimizer = SimpleNamespace(param_groups=[{}], dense_shard_return=False, distributed_dense_coalesce=False)
 
         def _prepare(batch, buffers, while_gathering):
             del buffers
@@ -1024,6 +1024,7 @@ class TestMuonLogicalSchedule(unittest.TestCase):
         optimizer._compute_shard_updates = _compute
         optimizer._pack_shard_updates = _pack
         optimizer._launch_shard_axis_broadcasts = lambda *_args: []
+        optimizer._launch_pipeline_return = Muon._launch_pipeline_return.__get__(optimizer)
         optimizer._apply_pipeline_batch = _apply
 
         adapter = SimpleNamespace(optimizer=optimizer)
@@ -1087,6 +1088,88 @@ class TestMuonLogicalSchedule(unittest.TestCase):
         self.assertFalse(adapter._supports_cross_partition_pipeline([[unit], [local]]))
         runtime.supports_delayed_pipeline.return_value = False
         self.assertFalse(adapter._supports_cross_partition_pipeline([[unit], [unit]]))
+
+    def test_fsdp64_dense_batches_use_each_owner_once(self):
+        """Large dense matrices stay on distinct owners with balanced coverage of four hosts."""
+        group = mock.sentinel.fsdp
+        assignment = SimpleNamespace(shard_pgs=(group,), is_replicated=False)
+        optimizer = SimpleNamespace(
+            compute_backend="distributed_mega_muon", reshape_fn=None, zeropower_fn=None,
+            ns_transform_fn=None, momentum_update_fn=None, post_update_fn=None,
+            _equal_shard_axis=mock.Mock(return_value=0),
+        )
+        batches = [
+            _ShardBatch(0, assignment, [
+                SimpleNamespace(shape=(12288, 4096), dtype=torch.float32) for _ in range(11)
+            ], True)
+            for _ in range(4)
+        ]
+        with (mock.patch("hyper_parallel.core.optimizer.muon._supports_hmc_muon", return_value=True),
+              mock.patch("hyper_parallel.core.optimizer.muon.dist.get_world_size", return_value=64)):
+            result = Muon._coalesce_fsdp64_owner_batches(optimizer, batches, torch.device("cpu"))
+            self.assertEqual(result.params, [param for batch in batches for param in batch.params])
+            self.assertEqual(len(set(result.compute_owners)), 44)
+            self.assertEqual([sum(owner // 16 == host for owner in result.compute_owners)
+                              for host in range(4)], [11] * 4)
+
+            batches[-1].params[-1] = batches[0].params[0]
+            self.assertIsNone(Muon._coalesce_fsdp64_owner_batches(optimizer, batches, torch.device("cpu")))
+
+    def test_edp4_splits_only_independent_expert_partitions(self):
+        """Permit the EDP4 packed layout through the usual optimizer constructor."""
+        param = torch.nn.Parameter(torch.ones(2, 2))
+        optimizer = _muon([param], compute_backend="distributed_mega_muon", distributed_dense_coalesce=True,
+                          distributed_split_expert_swap=True, distributed_split_swap_copies=True)
+        self.assertFalse(optimizer.distributed_resident_overlap)
+        self.assertTrue(optimizer.distributed_dense_coalesce)
+
+        def unit(shape, replicated=False):
+            return SimpleNamespace(hsdp_assign=SimpleNamespace(
+                is_shard=True, is_replicated=replicated, shard_pgs=(mock.sentinel.edp,),
+                owned_params=[SimpleNamespace(shape=shape)],
+            ))
+
+        w13, w2 = unit((8, 2816, 4096)), unit((8, 4096, 1408))
+        mixed = [unit((4096, 12288)), w2]
+        replicated = [unit((8, 4096, 1408), replicated=True), w13]
+        with mock.patch("hyper_parallel.core.optimizer.swap_muon.dist.get_world_size", return_value=4):
+            output = MuonSwapAdapter._split_edp4_packed_batches([[w13, w2], mixed, replicated])
+        self.assertEqual(output, [[w13], [w2], mixed, replicated])
+
+    def test_early_release_follows_distinct_momentum_input_preparation(self):
+        """Use the owner input callback to release state before owner compute."""
+        trace = []
+        assignment = SimpleNamespace(is_replicated=False)
+        batch = _ShardBatch(0, assignment, [mock.sentinel.param], True)
+        plan = SimpleNamespace(group=mock.sentinel.edp)
+        optimizer = SimpleNamespace(
+            compute_backend="distributed_mega_muon", momentum_update_fn=None, post_update_fn=None,
+            _distributed_shard_plan=mock.Mock(return_value=plan),
+        )
+        adapter = SimpleNamespace(optimizer=optimizer)
+        unit = SimpleNamespace(slots=[SimpleNamespace(swappable=True)])
+
+        def submit(_batch, _plan, *, momentum_ready=None):
+            trace.append("momentum")
+            if momentum_ready is not None:
+                momentum_ready()
+            trace.append("owner compute")
+
+        run = mock.Mock()
+        run.submit.side_effect = submit
+        key = (torch.device("cpu"),)
+        with mock.patch("hyper_parallel.core.optimizer.swap_muon._DistributedMuonRun", return_value=run):
+            pipeline = _MuonCrossPartitionPipeline(adapter, mock.Mock(), early_offload=True)
+            pipeline._remaining[0] = 1
+            pipeline._report_completion = lambda _index: trace.append("release")
+            pipeline._push_shard(0, key, unit, batch)
+            self.assertEqual(trace, ["momentum", "release", "owner compute"])
+
+            trace.clear()
+            assignment.is_replicated = True
+            pipeline._remaining[1] = 1
+            pipeline._push_shard(1, key, unit, batch)
+            self.assertEqual(trace, ["momentum", "owner compute", "release"])
 
     def test_cross_partition_pipeline_accepts_zero_transfer_rank(self):
         """Missing local swap state does not select a different collective schedule."""

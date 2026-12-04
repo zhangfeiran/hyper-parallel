@@ -30,6 +30,8 @@ import torch.distributed as dist
 
 from hyper_parallel.core.optimizer.muon import (
     Muon,
+    _HMC_W13_SHAPE,
+    _HMC_W2_SHAPE,
     _supports_hmc_muon,
     _DistributedMuonRun,
     _ShardBatch,
@@ -528,7 +530,56 @@ class MuonSwapAdapter(StateSwapAdapter):
             split = [[unit] for batch in batches[:4] for unit in batch] + batches[4:]
             if self._resident_dense_window_plan(split):
                 return split
+        if self.optimizer.distributed_dense_coalesce and self.runtime.packed_enabled:
+            batches = self._coalesce_fsdp64_partitions(batches)
+        if self.optimizer.distributed_split_expert_swap and self.config.swap_times >= 16 and self.runtime.packed_enabled:
+            batches = self._split_edp4_packed_batches(batches)
         return batches
+
+    @staticmethod
+    def _split_edp4_packed_batches(batches):
+        """Trim staging by separating independent EDP4 expert update units."""
+        def expert_unit(unit):
+            assignment = unit.hsdp_assign
+            return (assignment is not None and assignment.is_shard and not assignment.is_replicated
+                    and len(assignment.shard_pgs) == 1 and dist.get_world_size(assignment.shard_pgs[0]) == 4
+                    and assignment.owned_params
+                    and all(tuple(param.shape) in (_HMC_W13_SHAPE, _HMC_W2_SHAPE)
+                            for param in assignment.owned_params))
+
+        result = []
+        for batch in batches:
+            if len(batch) > 1 and all(expert_unit(unit) for unit in batch):
+                result.extend([unit] for unit in batch)
+            else:
+                result.append(batch)
+        return result
+
+    def _coalesce_fsdp64_partitions(self, batches):
+        """Pair adjacent small dense uploads without shifting the expert arena sequence."""
+        def dense(batch):
+            if len(batch) != 2 or any(self._shard_pipeline_key(unit) is None for unit in batch):
+                return False
+            shards = list(self._iter_shard_batches(batch))
+            return self.optimizer._coalesce_fsdp64_owner_batches(shards, batch[0].logical_device) is not None
+
+        result = []
+        for eligible, sequence in groupby(batches, key=dense):
+            run = list(sequence)
+            if eligible:
+                # Four short partitions become two. The later expert batches retain their arena IDs.
+                for offset in range(0, len(run) - 3, 4):
+                    original = run[offset:offset + 4]
+                    fused = (original[0] + original[1], original[2] + original[3])
+                    if all(self.optimizer._coalesce_fsdp64_owner_batches(
+                            list(self._iter_shard_batches(pair)), pair[0].logical_device) is not None
+                           for pair in fused):
+                        result.extend(fused)
+                    else:
+                        result.extend(original)
+                run = run[len(run) // 4 * 4:]
+            result.extend(run)
+        return result
 
     def run_pipeline(
             self,
@@ -546,8 +597,9 @@ class MuonSwapAdapter(StateSwapAdapter):
             self,
             step_context["broadcaster"],
         )
-        if windows or self.optimizer.local_expert_fused_ns:
-            pipeline.early_offload = self.optimizer.distributed_early_offload
+        pipeline.early_offload = self.optimizer.distributed_early_offload and (
+            self.runtime.packed_enabled or self.optimizer.local_expert_fused_ns
+        )
         resident = _ResidentDenseMuon(pipeline, batch_lists, windows) if windows else None
         try:
             if resident is None:
@@ -1047,6 +1099,12 @@ class _MuonCrossPartitionPipeline:
                 continue
             self._devices.add(key[0])
             operations.extend(("shard", key, unit, shard_batch) for shard_batch in shard_batches)
+        if (self.optimizer.distributed_dense_coalesce and len(operations) in (2, 4)
+                and all(item[0] == "shard" and item[1] == operations[0][1] for item in operations)):
+            _, key, unit, _ = operations[0]
+            merged = self.optimizer._coalesce_fsdp64_owner_batches([item[3] for item in operations], key[0])
+            if merged is not None:
+                return [("shard", key, unit, merged)]
         if self.coalesce_dense and len(operations) == 2:
             first, second = operations
             if first[0] == second[0] == "shard" and first[1] == second[1]:
@@ -1071,6 +1129,8 @@ class _MuonCrossPartitionPipeline:
                     self._active_key = key
                     self._distributed = _DistributedMuonRun(self.optimizer, plan.group, self.broadcaster)
                 if (self.early_offload and self._remaining[owner] == 1
+                        and not batch.assignment.is_replicated
+                        and self.optimizer.momentum_update_fn is None and self.optimizer.post_update_fn is None
                         and any(slot.swappable for slot in unit.slots)):
                     # The built-in momentum update materializes separate BF16 storage.
                     # Releasing at that event lets D2H overlap the owner's collectives.

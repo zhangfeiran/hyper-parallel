@@ -210,11 +210,18 @@ class _DistributedMuonRun:
                 # Import the optional backend only on its eligible device path.
                 from hyper_multicore import newton_schulz
 
+                outputs = [
+                    newton_schulz(matrix.contiguous(), coefficients=_NS_ASYM5_COEFFS,
+                                  epsilon=group["ns_epsilon"],
+                                  reuse_input=owner_epilogue and optimizer.distributed_reuse_w13_input)
+                    for matrix in matrices
+                ]
+                if owner_epilogue:
+                    return outputs
                 scale = compute_muon_slice_scale(matrices[0], group["matched_adamw_rms"], group["zero_rms_scale_mode"])
                 if group["apply_lr_in_update"]:
                     scale *= -group["lr"]
-                return [newton_schulz(matrix.contiguous(), coefficients=_NS_ASYM5_COEFFS,
-                                      epsilon=group["ns_epsilon"]).mul_(scale) for matrix in matrices]
+                return [output.mul_(scale) for output in outputs]
             if getattr(plan, "contiguous_shards", False):
                 updates = optimizer._compute_shard_updates(dict(zip(owned, matrices)), group, plan.size,
                                                            return_owner_outputs=True,
@@ -568,16 +575,17 @@ class Muon(BaseDistributedOptimizer):
             distributed_owner_epilogue: Fuse update scaling and parameter writeback for contiguous owner returns.
             distributed_resident_overlap: Schedule independent resident dense owner work during expert state transfers
                 for the supported A3 packed geometry.
-            distributed_dense_coalesce: Combine adjacent large dense batches in the same resident partition.
-                Requires distributed_resident_overlap and the supported A3 FSDP32 geometry.
+            distributed_dense_coalesce: Combine adjacent large A3 dense batches. FSDP32 needs resident
+                overlap. FSDP64 can coalesce small packed partitions using distinct owners.
             distributed_w13_wave_overlap: Dispatch and return W13 in four-expert waves for eligible
                 A3 EDP2 owner batches. Requires distributed_owner_epilogue.
-            distributed_early_offload: Release packed expert momentum once the last BF16 inputs
-                have been enqueued on the supported resident overlap path.
+            distributed_early_offload: Release packed sharded momentum once the last independent BF16
+                inputs have been enqueued. Custom momentum and replica callbacks retain the usual fence.
             distributed_split_expert_swap: Split the transferred HY106 expert partitions into
-                single HSDP assignments to limit the size of each packed staging arena.
+                single HSDP assignments to limit the size of each packed staging arena. Supports
+                the EDP2 resident layout and the packed EDP4 expert layout.
             distributed_split_swap_copies: Run packed H2D and D2H on separate streams
-                with the same number of staging arenas. Requires distributed_resident_overlap.
+                with the same number of staging arenas.
             distributed_reuse_w13_input: Reuse private owner input storage for eligible
                 A3 W13 NS results. Requires distributed_owner_epilogue and HyperMulticore support.
             distributed_owner_return_same_stream: Avoid allocator stream registration for the
@@ -647,10 +655,10 @@ class Muon(BaseDistributedOptimizer):
         if advanced.distributed_resident_overlap and compute_backend != "distributed_mega_muon":
             raise ValueError("distributed_resident_overlap requires distributed_mega_muon")
         self.distributed_resident_overlap = advanced.distributed_resident_overlap
-        for option, dependency in (("distributed_dense_coalesce", "distributed_resident_overlap"),
-                                   ("distributed_early_offload", "distributed_resident_overlap"),
-                                   ("distributed_split_expert_swap", "distributed_resident_overlap"),
-                                   ("distributed_split_swap_copies", "distributed_resident_overlap"),
+        for option, dependency in (("distributed_dense_coalesce", "distributed_mega_muon"),
+                                   ("distributed_early_offload", "distributed_mega_muon"),
+                                   ("distributed_split_expert_swap", "distributed_mega_muon"),
+                                   ("distributed_split_swap_copies", "distributed_mega_muon"),
                                    ("distributed_reuse_w13_input", "distributed_owner_epilogue"),
                                    ("distributed_owner_return_same_stream", "distributed_owner_epilogue"),
                                    ("distributed_strided_owner_return", "distributed_owner_return_same_stream"),
@@ -659,7 +667,9 @@ class Muon(BaseDistributedOptimizer):
             value = getattr(advanced, option)
             if not isinstance(value, bool):
                 raise TypeError(f"{option} must be a bool")
-            if value and not getattr(advanced, dependency):
+            dependency_enabled = (compute_backend == dependency if dependency == "distributed_mega_muon"
+                                  else getattr(advanced, dependency))
+            if value and not dependency_enabled:
                 raise ValueError(f"{option} requires {dependency}")
             setattr(self, option, value)
         if self.distributed_owner_return_same_stream and not self.distributed_paired_exchange:
@@ -1069,6 +1079,31 @@ class Muon(BaseDistributedOptimizer):
         owners = (*range(11), *range(16, 27))
         return replace(first, params=params, compute_owners=owners)
 
+    def _coalesce_fsdp64_owner_batches(self, batches, device):
+        """Share at most 44 large matrices across the 64 dense compute owners."""
+        if len(batches) not in (2, 4) or device is None or not _supports_hmc_muon(device):
+            return None
+        first = batches[0]
+        process_groups = first.assignment.shard_pgs
+        if len(process_groups) != 1 or dist.get_world_size(process_groups[0]) != 64:
+            return None
+        if (self.compute_backend != "distributed_mega_muon" or self.reshape_fn is not None
+                or self.zeropower_fn is not None or self.ns_transform_fn is not None
+                or self.momentum_update_fn is not None or self.post_update_fn is not None):
+            return None
+        if any(batch.group_idx != first.group_idx or not batch.last_in_assignment
+               or batch.assignment.is_replicated or batch.assignment.shard_pgs != process_groups
+               or len(batch.params) != 11 for batch in batches):
+            return None
+        params = [param for batch in batches for param in batch.params]
+        if (len({id(param) for param in params}) != len(params)
+                or any(tuple(param.shape) not in _HMC_LARGE_DENSE_SHAPES or param.dtype != torch.float32
+                       or self._equal_shard_axis(param, 64) is None for param in params)):
+            return None
+        # Spread full matrices over host-major ranks while leasing one full buffer per owner.
+        owners = tuple(local + host * 16 for local in range(16) for host in range(4))[:len(params)]
+        return replace(first, params=params, compute_owners=owners)
+
     def _distributed_shard_plan(self, batch, device):
         """Route equal shards using the selected deterministic owner assignment."""
         if device.type != "npu":
@@ -1082,7 +1117,8 @@ class Muon(BaseDistributedOptimizer):
                               and group["ns_epsilon"] == 1e-10)
         overlap_w13 = (allow_expert_waves and self.distributed_w13_wave_overlap and self.distributed_owner_epilogue
                        and not batch.assignment.is_replicated)
-        key = (pg, batch.group_idx, tuple(batch.params), policy, allow_expert_waves, batch.compute_owners, overlap_w13)
+        key = (pg, batch.group_idx, tuple(batch.params), policy, allow_expert_waves,
+               batch.compute_owners, overlap_w13, self.distributed_owner_epilogue)
         if key in self._distributed_plans:
             return self._distributed_plans[key]
         from hyper_multicore.experimental import MuonShardPlan
@@ -1100,6 +1136,13 @@ class Muon(BaseDistributedOptimizer):
             coords = self._shard_compute_coord[batch.group_idx]
             owners = [coords.get(indices[p], (0,))[0] for p in batch.params]
             unique_owners = set(owners)
+            expert_layout = (
+                allow_expert_waves and (size == 2 or (size == 4 and self.distributed_owner_epilogue))
+                and self.momentum_update_fn is None and self.post_update_fn is None
+                and all(axis == 1 for axis in axes) and all(p.dtype == torch.float32 for p in batch.params)
+                and all(shape in (_HMC_W13_SHAPE, _HMC_W2_SHAPE) for shape in shapes)
+                and hasattr(MuonShardPlan, "contiguous_shards") and _supports_hmc_muon(device)
+            )
             if (overlap_w13 and size == len(owners) == len(unique_owners) == 2 and axes == [1, 1]
                     and all(shape == _HMC_W13_SHAPE for shape in shapes)
                     and all(p.dtype == torch.float32 for p in batch.params)
@@ -1113,16 +1156,14 @@ class Muon(BaseDistributedOptimizer):
                 idle = (rank for rank in range(size) if rank not in unique_owners)
                 wave_owners = [rank for owner in owners for rank in (owner, next(idle))]
                 transport = MuonShardPlan(pg, [_HMC_W13_WAVE_SHAPE] * len(wave_owners), wave_owners,
-                                          [axis for axis in axes for _ in range(2)])
+                                          [axis for axis in axes for _ in range(2)],
+                                          contiguous_shards=expert_layout and size == 4)
                 plan = _DistributedExpertWavePlan(transport)
             else:
                 if redistribute:
                     matrix_shapes = [self._shape_to_core_shape(shape) for shape in shapes]
                     owners = balance_shard_compute_owners(shapes, matrix_shapes, owners, size)
-                if (allow_expert_waves and size == 2 and self.momentum_update_fn is None and self.post_update_fn is None
-                        and all(axis == 1 for axis in axes) and all(p.dtype == torch.float32 for p in batch.params)
-                        and all(shape in (_HMC_W13_SHAPE, _HMC_W2_SHAPE) for shape in shapes)
-                        and hasattr(MuonShardPlan, "contiguous_shards") and _supports_hmc_muon(device)):
+                if expert_layout:
                     plan = MuonShardPlan(pg, shapes, owners, axes, contiguous_shards=True)
                 else:
                     plan = MuonShardPlan(pg, shapes, owners, axes)
