@@ -18,11 +18,11 @@
 import math
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass, field
-from functools import partial
-from itertools import chain, groupby
+from dataclasses import dataclass, field, replace
+from functools import lru_cache, partial
+from itertools import accumulate, chain, groupby
 import logging
-from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Deque, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.distributed as dist
@@ -36,8 +36,11 @@ from hyper_parallel.core.optimizer.sharding_category import (
     build_owner_by_size,
 )
 from hyper_parallel.core.optimizer.muon_shard import (
+    DenseShardReturn,
+    DenseShardReturnPlan,
     _comm_device_for_group,
     _debug_param_shard_metadata,
+    balance_shard_compute_owners,
     build_pad_ns_inputs,
     build_param_shard_metadata_for_group,
     chunk_update_by_layout,
@@ -47,6 +50,8 @@ from hyper_parallel.core.optimizer.muon_shard import (
 
 logger = logging.getLogger(__name__)
 
+if TYPE_CHECKING:
+    from hyper_multicore.experimental import MuonShardPlan
 
 # Legacy: single-coefficient quintic NS (Keller Jordan / Moonlight).
 # Same (a, b, c) applied every step; typically 5 steps.
@@ -89,6 +94,7 @@ class _ShardBatch:
     assignment: HSDPGroupAssignment
     params: List[torch.nn.Parameter]
     last_in_assignment: bool
+    compute_owners: Tuple[int, ...] = ()
 
 
 _PackedShardUpdates = Dict[
@@ -115,8 +121,174 @@ class _BroadcastShardBatch:
     """Packed updates kept alive until the compute stream joins the broadcasts."""
 
     batch: _ShardBatch
-    packed: _PackedShardUpdates
+    packed: Union[_PackedShardUpdates, DenseShardReturn]
     works: List[dist.Work]
+
+
+@dataclass(frozen=True)
+class _DistributedExpertWavePlan:
+    """The transport sees two independent expert waves for each optimizer parameter."""
+
+    transport: "MuonShardPlan"
+
+    @property
+    def group(self) -> dist.ProcessGroup:
+        """Return the shard group of the transport plan."""
+        return self.transport.group
+
+
+@dataclass(frozen=True)
+class _DistributedW13Waves:
+    """Use the same transport plan for each consecutive four-expert wave."""
+
+    transport: "MuonShardPlan"
+
+    @property
+    def group(self) -> dist.ProcessGroup:
+        """Return the shard group shared by both waves."""
+        return self.transport.group
+
+
+class _DistributedMuonRun:
+    """Bind optimizer math and replica completion to the HMC owner pipeline."""
+
+    def __init__(self, optimizer, group, broadcaster, local_window=None):
+        from hyper_multicore.experimental import DistributedMegaMuon
+
+        if optimizer.distributed_paired_exchange:
+            self.engine = DistributedMegaMuon(group, paired_exchange=True)
+        else:
+            self.engine = DistributedMegaMuon(group)
+        self.optimizer = optimizer
+        self.broadcaster = broadcaster
+        self.local_window = local_window
+
+    def submit(self, batch, plan, *, momentum_ready: Optional[Callable[[], None]] = None):
+        optimizer = self.optimizer
+        group = optimizer.param_groups[batch.group_idx]
+        first_work = partial(self.local_window, batch.group_idx) if self.local_window is not None else None
+        prepacked = (
+            optimizer.distributed_direct_momentum and getattr(plan, "contiguous_shards", False)
+            and group["nesterov"] and optimizer._update_muon_momentum_mode == "legacy"
+            and hasattr(self.engine, "submit_prepacked")
+        )
+        if not prepacked:
+            inputs = optimizer._update_muon_momentum(group, batch.params)
+            shards = build_pad_ns_inputs(
+                batch.params, inputs, optimizer._param_shard_metadata, fallback_dtype=torch.bfloat16,
+            )
+            if momentum_ready is not None:
+                momentum_ready()
+            if isinstance(plan, _DistributedW13Waves):
+                self._submit_w13_waves(batch, plan.transport, shards, group, first_work)
+                return
+        device = to_local_if_dtensor(batch.params[0].data).device if prepacked else shards[0].device
+        split_experts = isinstance(plan, _DistributedExpertWavePlan)
+        if split_experts:
+            shards = [wave for shard in shards for wave in shard.chunk(2, dim=0)]
+            plan = plan.transport
+        owned = [] if split_experts else [batch.params[i] for i in plan.owned]
+        # A contiguous owner plan returns the original BF16 values without any
+        # further optimizer transforms. Scale once at each destination's writeback.
+        owner_epilogue = optimizer.distributed_owner_epilogue and plan.contiguous_shards
+        reuse_w13 = (
+            optimizer.distributed_reuse_w13_input and owner_epilogue and not split_experts
+            and group["ns_variant"] == "asym5" and group["ns_steps"] == 5 and group["ns_epsilon"] == 1e-10
+            and len(owned) == 1 and tuple(owned[0].shape) == _HMC_W13_SHAPE
+            and _supports_hmc_muon(device)
+        )
+
+        def compute(matrices):
+            if reuse_w13:
+                # Contiguous exchange reconstructs each owner matrix into a private tensor.
+                from hyper_multicore import newton_schulz
+
+                return [newton_schulz(matrices[0], coefficients=_NS_ASYM5_COEFFS,
+                                      epsilon=group["ns_epsilon"], reuse_input=True)]
+            if split_experts:
+                # The existing A3 W13 path already runs each four-expert wave separately.
+                # Import the optional backend only on its eligible device path.
+                from hyper_multicore import newton_schulz
+
+                scale = compute_muon_slice_scale(matrices[0], group["matched_adamw_rms"], group["zero_rms_scale_mode"])
+                if group["apply_lr_in_update"]:
+                    scale *= -group["lr"]
+                return [newton_schulz(matrix.contiguous(), coefficients=_NS_ASYM5_COEFFS,
+                                      epsilon=group["ns_epsilon"]).mul_(scale) for matrix in matrices]
+            if getattr(plan, "contiguous_shards", False):
+                updates = optimizer._compute_shard_updates(dict(zip(owned, matrices)), group, plan.size,
+                                                           return_owner_outputs=True,
+                                                           scale_owner_outputs=not owner_epilogue)
+            else:
+                updates = optimizer._compute_shard_updates(dict(zip(owned, matrices)), group, plan.size)
+            return [updates[p] for p in owned]
+
+        def apply(updates):
+            if self.local_window is not None:
+                self.local_window(batch.group_idx)
+            weights = [to_local_if_dtensor(p.data) for p in batch.params]
+            if split_experts:
+                weights = [wave for weight in weights for wave in weight.chunk(2, dim=0)]
+            if owner_epilogue:
+                self._apply_owner_return(plan, weights, updates, group)
+            else:
+                optimizer._update_local_shards(weights, updates, group)
+            if batch.last_in_assignment and batch.assignment.is_replicated:
+                self.broadcaster.flush_group(batch.assignment)
+
+        if prepacked:
+            def prepare(destinations):
+                outputs = dict(zip(batch.params, destinations, strict=True))
+                inputs = optimizer._update_muon_momentum(group, batch.params, outputs=outputs)
+                for param, out in outputs.items():
+                    value = inputs.get(param)
+                    if value is None:
+                        out.zero_()
+                    elif value is not out:
+                        out.copy_(value)
+                if momentum_ready is not None:
+                    momentum_ready()
+
+            self.engine.submit_prepacked(plan, device, prepare=prepare, compute=compute, apply=apply,
+                                         during_first_gather=first_work)
+        else:
+            self.engine.submit(plan, shards, compute=compute, apply=apply, during_first_gather=first_work)
+
+    def _apply_owner_return(self, plan, weights, updates, group):
+        """Pass same-stream lifetime information only for the local paired results."""
+        optimizer = self.optimizer
+        if (optimizer.distributed_owner_return_same_stream and optimizer.distributed_paired_exchange
+                and plan.size == 2 and plan.contiguous_shards and plan.owned):
+            # The paired exchange returns local NS views for owned indices and HCCL views for the peers.
+            optimizer._apply_owner_updates(
+                weights, updates, plan.shapes, group, current_stream_owners=plan.owned,
+                allow_strided_local=optimizer.distributed_strided_owner_return,
+            )
+        else:
+            optimizer._apply_owner_updates(weights, updates, plan.shapes, group)
+
+    def _submit_w13_waves(self, batch, transport, shards, group, first_work):
+        """Expose each B4 result while preserving one FP32 momentum update per parameter."""
+        # This optional backend is only needed for the supported Ascend layout.
+        from hyper_multicore import newton_schulz
+
+        def compute(matrices):
+            return [newton_schulz(matrix, coefficients=_NS_ASYM5_COEFFS, epsilon=group["ns_epsilon"])
+                    for matrix in matrices]
+
+        def apply(updates, destinations, last_wave):
+            if last_wave and self.local_window is not None:
+                self.local_window(batch.group_idx)
+            self._apply_owner_return(transport, destinations, updates, group)
+
+        weights = [to_local_if_dtensor(param.data) for param in batch.params]
+        wave_size = _HMC_W13_WAVE_SHAPE[0]
+        for start in (0, wave_size):
+            inputs = [shard.narrow(0, start, wave_size) for shard in shards]
+            destinations = [weight.narrow(0, start, wave_size) for weight in weights]
+            apply_wave = partial(apply, destinations=destinations, last_wave=start == wave_size)
+            self.engine.submit(transport, inputs, compute=compute, apply=apply_wave,
+                               during_first_gather=first_work if start == 0 else None)
 
 
 _MUON_ADVANCED_DEFAULTS: Dict[str, Any] = {
@@ -130,6 +302,22 @@ _MUON_ADVANCED_DEFAULTS: Dict[str, Any] = {
     "zero_rms_scale_mode": "zero",
     "apply_lr_in_update": False,
     "overlap_shard_comm": False,
+    "dense_shard_return": False,
+    "distributed_owner_policy": "size",
+    "distributed_paired_exchange": False,
+    "distributed_owner_epilogue": False,
+    "distributed_resident_overlap": False,
+    "distributed_dense_coalesce": False,
+    "distributed_w13_wave_overlap": False,
+    "distributed_early_offload": False,
+    "distributed_split_expert_swap": False,
+    "distributed_split_swap_copies": False,
+    "distributed_reuse_w13_input": False,
+    "distributed_owner_return_same_stream": False,
+    "local_expert_fused_ns": False,
+    "distributed_strided_owner_return": False,
+    "distributed_direct_momentum": False,
+    "distributed_expert_drain": False,
 }
 
 
@@ -147,6 +335,22 @@ class _MuonAdvancedOptions:
     zero_rms_scale_mode: str
     apply_lr_in_update: bool
     overlap_shard_comm: bool
+    dense_shard_return: bool
+    distributed_owner_policy: str
+    distributed_paired_exchange: bool
+    distributed_owner_epilogue: bool
+    distributed_resident_overlap: bool
+    distributed_dense_coalesce: bool
+    distributed_w13_wave_overlap: bool
+    distributed_early_offload: bool
+    distributed_split_expert_swap: bool
+    distributed_split_swap_copies: bool
+    distributed_reuse_w13_input: bool
+    distributed_owner_return_same_stream: bool
+    local_expert_fused_ns: bool
+    distributed_strided_owner_return: bool
+    distributed_direct_momentum: bool
+    distributed_expert_drain: bool
 
 
 def _resolve_muon_advanced_options(options: Dict[str, Any]) -> _MuonAdvancedOptions:
@@ -181,6 +385,65 @@ def _resolve_ns_coefficients(
             )
         return tuple(tuple(row) for row in ns_coefficients[:steps])
     raise ValueError(f"ns_variant must be 'legacy', 'asym5', or 'custom', got {ns_variant!r}")
+
+
+_HMC_W13_SHAPE = (8, 2816, 4096)
+_HMC_W13_WAVE_SHAPE = (4, 2816, 4096)
+_HMC_W2_SHAPE = (8, 4096, 1408)
+_HMC_LOCAL_EXPERT_SHAPES = frozenset({_HMC_W13_WAVE_SHAPE, (4, 4096, 1408)})
+_HMC_LARGE_DENSE_SHAPES = frozenset({(12288, 4096), (4096, 12288)})
+_HMC_ASYM5_SHAPES = frozenset({
+    _HMC_W13_SHAPE, _HMC_W2_SHAPE, (16, 4096, 1408), (24, 4096, 1408),
+    (12288, 4096), (4096, 12288), (10944, 4096),
+})
+
+
+def _balanced_edp2_batch_sizes(shapes, owners, sizes):
+    """Pair the original owners within a contiguous A3 expert assignment."""
+    w13_count = shapes.count(_HMC_W13_SHAPE)
+    w2_count = len(shapes) - w13_count
+    if (not w2_count or w13_count % 2 or w2_count % 2
+            or shapes != (_HMC_W13_SHAPE,) * w13_count + (_HMC_W2_SHAPE,) * w2_count
+            or any(left == right for left, right in zip(owners[::2], owners[1::2]))):
+        return sizes
+    if not w13_count and max(sizes) == 5:
+        # One extra dispatch shard fills both owners with three B8 tiles each.
+        # Only widen a batch if it eliminates a dispatch/return pair.
+        full, tail = divmod(w2_count, 6)
+        merged = (6,) * full + ((tail,) if tail else ())
+        if len(merged) < len(sizes):
+            return merged
+    w13_batches = w13_count // 2
+    w2_batches = len(sizes) - w13_batches
+    if not 1 <= w2_batches <= w2_count // 2:
+        return sizes
+
+    # One W13 per owner preserves the four-expert compute waves. Up to three W2
+    # per owner use the validated B8/B16/B24 calls, all of which execute in eights.
+    pairs, extra = divmod(w2_count // 2, w2_batches)
+    if pairs + bool(extra) > 3:
+        return sizes
+    proposed = (2,) * w13_batches + (2 * (pairs + 1),) * extra + (2 * pairs,) * (w2_batches - extra)
+    stops = tuple(accumulate(sizes, initial=0))
+    w13_per_batch = [min(stop, w13_count) - min(start, w13_count) for start, stop in zip(stops, stops[1:])]
+    if any(count not in (0, 2) for count in w13_per_batch):
+        return sizes
+    # W13 has twice the BF16 payload of W2. Each candidate batch assigns half
+    # its payload to each rank, so the original total cap also bounds owner bytes.
+    capacity = max(count + size for count, size in zip(w13_per_batch, sizes))
+    largest = max(4 if w13_batches else 0, max(proposed[w13_batches:]))
+    return proposed if largest <= capacity else sizes
+
+
+@lru_cache(maxsize=16)
+def _supports_hmc_muon(device):
+    """Select the validated Torch-NPU arithmetic and chip for this optimizer path."""
+    if device.type != "npu":
+        return False
+    import torch_npu
+
+    return (torch_npu.__version__ == "2.7.1.post8"
+            and torch.npu.get_device_name(device).lower() == "ascend910_9382")
 
 
 def zeropower_via_newtonschulz5(
@@ -240,9 +503,12 @@ def compute_muon_slice_scale(
         zero_rms_scale_mode: str = "zero",
 ) -> float:
     """Compute Muon scale from the logical matrix dims of a reshaped slice."""
+    return _muon_scale_for_shape(tuple(slice_tensor.shape), matched_adamw_rms, zero_rms_scale_mode)
+
+
+def _muon_scale_for_shape(shape, matched_adamw_rms, zero_rms_scale_mode):
     if not matched_adamw_rms:
         return 1.0 if zero_rms_scale_mode == "use_lr" else 0.0
-    shape = tuple(slice_tensor.shape)
     if len(shape) == 3 and shape[1] == 1:
         logical_dims = (shape[0], shape[2])
     else:
@@ -272,6 +538,7 @@ class Muon(BaseDistributedOptimizer):
             ns_variant: str = "asym5",
             hsdp_replica_count: Optional[Union[int, Tuple[int, ...]]] = None,
             momentum_mode: str = "legacy",
+            compute_backend: str = "native",
             **advanced_options: Any,
     ) -> None:
         """Initialize Muon and build parameter-identity runtime caches.
@@ -296,6 +563,42 @@ class Muon(BaseDistributedOptimizer):
             reshape_fn: Optional logical-matrix reshape function.
             ns_transform_fn: Optional Newton-Schulz input transformation.
             post_update_fn: Optional callback applied after a parameter update.
+            dense_shard_return: Exchange only the local row updates for eligible world-size
+                NPU shard groups in the overlapping pipeline. Other layouts use broadcast.
+            distributed_owner_epilogue: Fuse update scaling and parameter writeback for contiguous owner returns.
+            distributed_resident_overlap: Schedule independent resident dense owner work during expert state transfers
+                for the supported A3 packed geometry.
+            distributed_dense_coalesce: Combine adjacent large dense batches in the same resident partition.
+                Requires distributed_resident_overlap and the supported A3 FSDP32 geometry.
+            distributed_w13_wave_overlap: Dispatch and return W13 in four-expert waves for eligible
+                A3 EDP2 owner batches. Requires distributed_owner_epilogue.
+            distributed_early_offload: Release packed expert momentum once the last BF16 inputs
+                have been enqueued on the supported resident overlap path.
+            distributed_split_expert_swap: Split the transferred HY106 expert partitions into
+                single HSDP assignments to limit the size of each packed staging arena.
+            distributed_split_swap_copies: Run packed H2D and D2H on separate streams
+                with the same number of staging arenas. Requires distributed_resident_overlap.
+            distributed_reuse_w13_input: Reuse private owner input storage for eligible
+                A3 W13 NS results. Requires distributed_owner_epilogue and HyperMulticore support.
+            distributed_owner_return_same_stream: Avoid allocator stream registration for the
+                local NS results of paired owner exchange. Requires distributed_owner_epilogue
+                and distributed_paired_exchange.
+            local_expert_fused_ns: Apply A3 complete-expert batches using fused NS and
+                writeback. Requires a HyperMulticore backend with support for these batches.
+            distributed_strided_owner_return: Apply aligned local expert slices in their
+                native layout. Requires distributed_owner_return_same_stream and a matching adapter.
+            distributed_direct_momentum: Produce legacy Nesterov BF16 values directly in
+                contiguous expert dispatch buffers with a compatible HMC owner pipeline.
+            distributed_expert_drain: Complete ready expert returns before the second-to-last
+                W13 prefetch wait in the split A3 packed schedule.
+            distributed_paired_exchange: Combine peer dispatch and return for supported two-rank
+                contiguous expert shard plans. Requires a matching HyperMulticore build.
+            distributed_owner_policy: "size" uses the original size-based owner assignment.
+                "balanced" reassigns existing NS batches by estimated compute and caps the
+                largest owner's payload at its original size. Only applies to distributed MegaMuon
+                with built-in NS and no model-provided matrix transforms. Use the same policy on all ranks.
+                On supported A3 W13 tails it can distribute independent four-expert waves.
+                For paired EDP2 experts it can also balance W2 communication batch boundaries.
             overlap_shard_comm: Overlap Muon computation with shard all-gather
                 and update broadcast on a single CUDA or NPU shard axis.
                 Distribute independent local batches evenly across communication
@@ -308,8 +611,69 @@ class Muon(BaseDistributedOptimizer):
             hsdp_replica_count: Optional optimizer-state replica group size.
             momentum_mode: Momentum formula, either "legacy" or "vanilla".
                 Both modes support distinct update and buffer coefficients.
+            compute_backend: "hyper_multicore" uses the optional HMC package for
+                FP32 legacy Nesterov and validated five-round BF16 asym5 shapes
+                on Ascend910_9382 with torch_npu 2.7.1.post8. Defaults to "native".
+                "distributed_mega_muon" also enables overlap and routes sharded inputs and outputs
+                through HyperMulticore on eligible NPU process groups.
+                An explicit zeropower_fn retains precedence over built-in NS.
         """
         advanced = _resolve_muon_advanced_options(advanced_options)
+        if compute_backend not in ("native", "hyper_multicore", "distributed_mega_muon"):
+            raise ValueError(f"unsupported Muon compute backend {compute_backend!r}")
+        self.compute_backend = compute_backend
+        if not isinstance(advanced.local_expert_fused_ns, bool):
+            raise TypeError("local_expert_fused_ns must be a bool")
+        if advanced.local_expert_fused_ns and compute_backend == "native":
+            raise ValueError("local_expert_fused_ns requires a HyperMulticore compute backend")
+        self.local_expert_fused_ns = advanced.local_expert_fused_ns
+        if not isinstance(advanced.distributed_paired_exchange, bool):
+            raise TypeError("distributed_paired_exchange must be a bool")
+        if advanced.distributed_paired_exchange and compute_backend != "distributed_mega_muon":
+            raise ValueError("distributed_paired_exchange requires distributed_mega_muon")
+        self.distributed_paired_exchange = advanced.distributed_paired_exchange
+        if not isinstance(advanced.distributed_direct_momentum, bool):
+            raise TypeError("distributed_direct_momentum must be a bool")
+        if advanced.distributed_direct_momentum and compute_backend != "distributed_mega_muon":
+            raise ValueError("distributed_direct_momentum requires distributed_mega_muon")
+        self.distributed_direct_momentum = advanced.distributed_direct_momentum
+        if not isinstance(advanced.distributed_owner_epilogue, bool):
+            raise TypeError("distributed_owner_epilogue must be a bool")
+        if advanced.distributed_owner_epilogue and compute_backend != "distributed_mega_muon":
+            raise ValueError("distributed_owner_epilogue requires distributed_mega_muon")
+        self.distributed_owner_epilogue = advanced.distributed_owner_epilogue
+        if not isinstance(advanced.distributed_resident_overlap, bool):
+            raise TypeError("distributed_resident_overlap must be a bool")
+        if advanced.distributed_resident_overlap and compute_backend != "distributed_mega_muon":
+            raise ValueError("distributed_resident_overlap requires distributed_mega_muon")
+        self.distributed_resident_overlap = advanced.distributed_resident_overlap
+        for option, dependency in (("distributed_dense_coalesce", "distributed_resident_overlap"),
+                                   ("distributed_early_offload", "distributed_resident_overlap"),
+                                   ("distributed_split_expert_swap", "distributed_resident_overlap"),
+                                   ("distributed_split_swap_copies", "distributed_resident_overlap"),
+                                   ("distributed_reuse_w13_input", "distributed_owner_epilogue"),
+                                   ("distributed_owner_return_same_stream", "distributed_owner_epilogue"),
+                                   ("distributed_strided_owner_return", "distributed_owner_return_same_stream"),
+                                   ("distributed_expert_drain", "distributed_split_swap_copies"),
+                                   ("distributed_w13_wave_overlap", "distributed_owner_epilogue")):
+            value = getattr(advanced, option)
+            if not isinstance(value, bool):
+                raise TypeError(f"{option} must be a bool")
+            if value and not getattr(advanced, dependency):
+                raise ValueError(f"{option} requires {dependency}")
+            setattr(self, option, value)
+        if self.distributed_owner_return_same_stream and not self.distributed_paired_exchange:
+            raise ValueError("distributed_owner_return_same_stream requires distributed_paired_exchange")
+        if self.distributed_expert_drain and not self.distributed_split_expert_swap:
+            raise ValueError("distributed_expert_drain requires distributed_split_expert_swap")
+        if advanced.distributed_owner_policy not in ("size", "balanced"):
+            raise ValueError("distributed_owner_policy must be 'size' or 'balanced'")
+        if advanced.distributed_owner_policy != "size" and compute_backend != "distributed_mega_muon":
+            raise ValueError("distributed_owner_policy='balanced' requires distributed_mega_muon")
+        if not isinstance(advanced.dense_shard_return, bool):
+            raise TypeError("dense_shard_return must be a bool")
+        if advanced.dense_shard_return and not (advanced.overlap_shard_comm or compute_backend == "distributed_mega_muon"):
+            raise ValueError("dense_shard_return requires overlap_shard_comm")
         if not isinstance(advanced.overlap_shard_comm, bool):
             raise TypeError("overlap_shard_comm must be a bool")
         if momentum_mode not in ("legacy", "vanilla"):
@@ -354,7 +718,9 @@ class Muon(BaseDistributedOptimizer):
         self._update_muon_momentum_mode = momentum_mode
         self.ns_transform_fn = advanced.ns_transform_fn
         self.post_update_fn = advanced.post_update_fn
-        self.overlap_shard_comm = advanced.overlap_shard_comm
+        self.overlap_shard_comm = advanced.overlap_shard_comm or compute_backend == "distributed_mega_muon"
+        self.dense_shard_return = advanced.dense_shard_return
+        self.distributed_owner_policy = advanced.distributed_owner_policy
         self.reset_optimizer_parameters()
 
     def reset_optimizer_parameters(self) -> None:
@@ -364,6 +730,9 @@ class Muon(BaseDistributedOptimizer):
             # Peers are parked until communication rebuild. Shape collectives
             # must run on all workers from rebuild_recovery_state instead.
             self._param_shard_metadata = {}
+            self._dense_return_plans = {}
+            self._distributed_plans = {}
+            self._distributed_edp2_cuts = {}
         else:
             self._build_param_shard_metadata()
         if self.hsdp_replica_count is None:
@@ -619,9 +988,39 @@ class Muon(BaseDistributedOptimizer):
         """Keep the serial shard batch membership and replica flush boundaries."""
         for group_idx, assignment in assignments:
             shard_size = dist.get_world_size(assignment.shard_pgs[0])
-            batches = self._split_into_memory_safe_batches(assignment.owned_params, shard_size, shard_size)
+            params = assignment.owned_params
+            batches = self._split_into_memory_safe_batches(params, shard_size, shard_size)
+            if (shard_size == 2 and getattr(self, "distributed_owner_policy", "size") == "balanced" and len(batches) > 1
+                    and any(len(batch) % 2 for batch in batches)):
+                batches = self._balance_edp2_batches(group_idx, assignment, params, batches)
             for batch_idx, params in enumerate(batches):
                 yield _ShardBatch(group_idx, assignment, params, batch_idx == len(batches) - 1)
+
+    def _balance_edp2_batches(self, group_idx, assignment, params, batches):
+        """Keep residency and per-parameter owners fixed while balancing an expert assignment."""
+        group = self.param_groups[group_idx]
+        if (self.compute_backend != "distributed_mega_muon" or len(assignment.shard_pgs) != 1
+                or self.reshape_fn is not None or self.ns_transform_fn is not None or self.zeropower_fn is not None
+                or self.momentum_update_fn is not None or self.post_update_fn is not None
+                or group["ns_variant"] != "asym5" or group["ns_steps"] != 5 or group["ns_epsilon"] != 1e-10
+                or not _supports_hmc_muon(to_local_if_dtensor(params[0]).device)):
+            return batches
+        sizes = tuple(map(len, batches))
+        key = (assignment.shard_pgs[0], group_idx, tuple(params), sizes)
+        if key not in self._distributed_edp2_cuts:
+            shapes = tuple(tuple(p.shape) for p in params)
+            cuts = sizes
+            if (all(shape in (_HMC_W13_SHAPE, _HMC_W2_SHAPE) for shape in shapes)
+                    and all(p.dtype == torch.float32 and self._equal_shard_axis(p, 2) == 1 for p in params)):
+                coords = self._shard_compute_coord[group_idx]
+                owners = tuple(coords.get(r.index, (0,))[0] for r in assignment.owned_records)
+                cuts = _balanced_edp2_batch_sizes(shapes, owners, sizes)
+            self._distributed_edp2_cuts[key] = cuts
+        cuts = self._distributed_edp2_cuts[key]
+        if cuts == sizes:
+            return batches
+        stops = tuple(accumulate(cuts, initial=0))
+        return [params[start:stop] for start, stop in zip(stops, stops[1:])]
 
     def _prepare_shard_batch(
             self, batch: _ShardBatch, buffers: _ShardPipelineBuffers, while_gathering: Callable[[], None],
@@ -635,12 +1034,136 @@ class Muon(BaseDistributedOptimizer):
                 owner_buffer_cache=buffers.owner, overlap_work=while_gathering,
             )
 
+    def _equal_shard_axis(self, param, size):
+        meta = self._param_shard_metadata.get(param)
+        if param.ndim < 2 or meta is None or len(meta.stage_metas) != 1:
+            return None
+        stage = meta.stage_metas[0]
+        dim = stage.tensor_dim % param.ndim
+        local = list(param.shape)
+        local[dim] //= size
+        if (param.numel() == 0 or stage.shard_size != size or param.shape[dim] % size
+                or stage.split_sizes != (local[dim],) * size or tuple(local) != meta.local_shape):
+            return None
+        return dim
+
+    def _coalesce_dense_owner_batches(self, first, second, device):
+        """Give each large resident matrix a distinct FSDP32 compute owner."""
+        assignment = first.assignment
+        if (first.group_idx != second.group_idx or not first.last_in_assignment or not second.last_in_assignment
+                or assignment.is_replicated or second.assignment.is_replicated
+                or assignment.shard_pgs != second.assignment.shard_pgs or len(assignment.shard_pgs) != 1
+                or len(first.params) != 11 or len(second.params) != 11
+                or dist.get_world_size(assignment.shard_pgs[0]) != 32 or not _supports_hmc_muon(device)):
+            return None
+        group = self.param_groups[first.group_idx]
+        if group["ns_variant"] != "asym5" or group["ns_steps"] != 5 or group["ns_epsilon"] != 1e-10:
+            return None
+        params = first.params + second.params
+        if (len({id(param) for param in params}) != len(params)
+                or any(tuple(param.shape) not in _HMC_LARGE_DENSE_SHAPES or param.dtype != torch.float32
+                       or self._equal_shard_axis(param, 32) is None for param in params)):
+            return None
+        # The logical group is host-major on the supported HY106 layout.
+        # Retain one matrix per owner so no rank receives a bigger full matrix buffer.
+        owners = (*range(11), *range(16, 27))
+        return replace(first, params=params, compute_owners=owners)
+
+    def _distributed_shard_plan(self, batch, device):
+        """Route equal shards using the selected deterministic owner assignment."""
+        if device.type != "npu":
+            return None
+        pg = batch.assignment.shard_pgs[0]
+        policy = self.distributed_owner_policy
+        group = self.param_groups[batch.group_idx]
+        redistribute = (policy == "balanced" and self.reshape_fn is None and self.ns_transform_fn is None
+                        and self.zeropower_fn is None)
+        allow_expert_waves = (redistribute and group["ns_variant"] == "asym5" and group["ns_steps"] == 5
+                              and group["ns_epsilon"] == 1e-10)
+        overlap_w13 = (allow_expert_waves and self.distributed_w13_wave_overlap and self.distributed_owner_epilogue
+                       and not batch.assignment.is_replicated)
+        key = (pg, batch.group_idx, tuple(batch.params), policy, allow_expert_waves, batch.compute_owners, overlap_w13)
+        if key in self._distributed_plans:
+            return self._distributed_plans[key]
+        from hyper_multicore.experimental import MuonShardPlan
+
+        size = dist.get_world_size(pg)
+        axes = [self._equal_shard_axis(param, size) for param in batch.params]
+        plan = None
+        if axes and None not in axes:
+            shapes = [tuple(p.shape) for p in batch.params]
+            if batch.compute_owners:
+                plan = MuonShardPlan(pg, shapes, batch.compute_owners, axes)
+                self._distributed_plans[key] = plan
+                return plan
+            indices = {r.param: r.index for r in batch.assignment.owned_records}
+            coords = self._shard_compute_coord[batch.group_idx]
+            owners = [coords.get(indices[p], (0,))[0] for p in batch.params]
+            unique_owners = set(owners)
+            if (overlap_w13 and size == len(owners) == len(unique_owners) == 2 and axes == [1, 1]
+                    and all(shape == _HMC_W13_SHAPE for shape in shapes)
+                    and all(p.dtype == torch.float32 for p in batch.params)
+                    and self.momentum_update_fn is None and self.post_update_fn is None
+                    and hasattr(MuonShardPlan, "contiguous_shards") and _supports_hmc_muon(device)):
+                transport = MuonShardPlan(pg, [_HMC_W13_WAVE_SHAPE] * 2, owners, axes, contiguous_shards=True)
+                plan = _DistributedW13Waves(transport)
+            elif (allow_expert_waves and 2 * len(owners) <= size and len(unique_owners) == len(owners)
+                    and 0 not in axes and all(shape == _HMC_W13_SHAPE for shape in shapes)
+                    and _supports_hmc_muon(device)):
+                idle = (rank for rank in range(size) if rank not in unique_owners)
+                wave_owners = [rank for owner in owners for rank in (owner, next(idle))]
+                transport = MuonShardPlan(pg, [_HMC_W13_WAVE_SHAPE] * len(wave_owners), wave_owners,
+                                          [axis for axis in axes for _ in range(2)])
+                plan = _DistributedExpertWavePlan(transport)
+            else:
+                if redistribute:
+                    matrix_shapes = [self._shape_to_core_shape(shape) for shape in shapes]
+                    owners = balance_shard_compute_owners(shapes, matrix_shapes, owners, size)
+                if (allow_expert_waves and size == 2 and self.momentum_update_fn is None and self.post_update_fn is None
+                        and all(axis == 1 for axis in axes) and all(p.dtype == torch.float32 for p in batch.params)
+                        and all(shape in (_HMC_W13_SHAPE, _HMC_W2_SHAPE) for shape in shapes)
+                        and hasattr(MuonShardPlan, "contiguous_shards") and _supports_hmc_muon(device)):
+                    plan = MuonShardPlan(pg, shapes, owners, axes, contiguous_shards=True)
+                else:
+                    plan = MuonShardPlan(pg, shapes, owners, axes)
+        self._distributed_plans[key] = plan
+        return plan
+
+    def _run_distributed_shards(self, batches, device, broadcaster, local_batches, quotas):
+        def local_window(group_idx):
+            key = group_idx, device
+            self._run_local_window(group_idx, local_batches.get(key), quotas.get(key))
+
+        plans = ((batch, self._distributed_shard_plan(batch, device)) for batch in batches)
+        for supported, segment in groupby(plans, key=lambda item: item[1] is not None):
+            first, plan = next(segment)
+            if supported:
+                run = _DistributedMuonRun(self, plan.group, broadcaster, local_window)
+                try:
+                    run.submit(first, plan)
+                    for batch, plan in segment:
+                        run.submit(batch, plan)
+                    run.engine.finish()
+                except Exception:
+                    run.engine.abort()
+                    raise
+            else:
+                self._run_shard_pipeline(first, (b for b, _ in segment), broadcaster, local_batches, device,
+                                         _ShardPipelineBuffers(), quotas)
+
     def _process_shard_pipeline(
             self, batches: Iterator[_ShardBatch], device: torch.device, broadcaster: AsyncReplicateBroadcaster,
             local_batches: Dict[_LocalQueueKey, _LocalBatches],
             quotas: _LocalWindowQuotas,
     ) -> None:
         """Overlap each batch's NS with its neighbors' collectives using two in-flight batches."""
+        if getattr(self, "compute_backend", "native") == "distributed_mega_muon":
+            try:
+                self._run_distributed_shards(batches, device, broadcaster, local_batches, quotas)
+            except Exception:
+                getattr(torch, device.type).synchronize(device)
+                raise
+            return
         first = next(batches)
         second = next(batches, None)
         if second is None:
@@ -689,11 +1212,7 @@ class Muon(BaseDistributedOptimizer):
             # Apply has consumed the previous broadcast slot. Pack before the
             # next gather unpacks into the owner slot, which updates may alias.
             with torch.profiler.record_function("muon.pipeline.broadcast"):
-                packed = self._pack_shard_updates(
-                    batch.params, updates, coords, (dist.get_rank(pg),), device, buffers.broadcast,
-                )
-                works = self._launch_shard_axis_broadcasts(packed, pg, 0, ())
-            pending = _BroadcastShardBatch(batch, packed, works)
+                pending = self._launch_pipeline_return(batch, updates, coords, device, buffers.broadcast)
 
         for following in following_batches:
             # Queue gather(i+1) before broadcast(i) on the same process group.
@@ -704,6 +1223,25 @@ class Muon(BaseDistributedOptimizer):
         run_local(batch.group_idx)
         self._apply_pipeline_batch(pending, broadcaster)
 
+    def _launch_pipeline_return(self, batch, updates, coords, device, cache) -> _BroadcastShardBatch:
+        """Return NS output using the collective shared by the native and packed-swap pipelines."""
+        pg = batch.assignment.shard_pgs[0]
+        shard_rank = dist.get_rank(pg)
+        if self.dense_shard_return and device.type == "npu" and dist.get_world_size(pg) == dist.get_world_size():
+            key = tuple(batch.params)
+            if key not in self._dense_return_plans:
+                self._dense_return_plans[key] = DenseShardReturnPlan.from_batch(
+                    batch.params, coords, self._param_shard_metadata, dist.get_world_size(pg), shard_rank,
+                )
+            plan = self._dense_return_plans[key]
+            if plan is not None:
+                packed, work = plan.launch(batch.params, updates, pg, device, cache)
+                return _BroadcastShardBatch(batch, packed, [work])
+        packed = self._pack_shard_updates(
+            batch.params, updates, coords, (shard_rank,), device=device, buffer_cache=cache,
+        )
+        return _BroadcastShardBatch(batch, packed, self._launch_shard_axis_broadcasts(packed, pg, 0, ()))
+
     def _apply_pipeline_batch(
             self, pending: _BroadcastShardBatch, broadcaster: AsyncReplicateBroadcaster,
     ) -> None:
@@ -712,7 +1250,13 @@ class Muon(BaseDistributedOptimizer):
         with torch.profiler.record_function("muon.pipeline.apply"):
             for work in pending.works:
                 work.wait()
-            self._apply_shard_updates(pending.packed, self.param_groups[batch.group_idx], batch.assignment)
+            group = self.param_groups[batch.group_idx]
+            if isinstance(pending.packed, DenseShardReturn):
+                weights = [to_local_if_dtensor(p.data) for p in batch.params]
+                updates = [v.view(w.shape) for v, w in zip(pending.packed.local_updates(), weights)]
+                self._update_local_shards(weights, updates, group)
+            else:
+                self._apply_shard_updates(pending.packed, group, batch.assignment)
         if batch.last_in_assignment and batch.assignment.is_replicated:
             broadcaster.flush_group(batch.assignment)
 
@@ -786,57 +1330,12 @@ class Muon(BaseDistributedOptimizer):
             self.shard_assignments_by_group[group_idx] = shard_hsdp_assignments
             self.shard_params_by_group[group_idx] = shard_params
 
-    @staticmethod
-    def _update_muon_momentum_foreach(
-            grads: List[torch.Tensor],
-            bufs: List[torch.Tensor],
-            momentum1: float,
-            momentum2: float,
-            nesterov: bool,
-            mode: str,
-    ) -> List[torch.Tensor]:
-        """Apply the built-in momentum formula in homogeneous foreach regions."""
-        if mode not in ("vanilla", "legacy"):
-            raise ValueError(
-                "Muon._update_muon_momentum_mode must be 'vanilla' or 'legacy', "
-                f"got {mode!r}"
-            )
-
-        # NPU mixed-dtype foreach may round BF16 differently from homogeneous
-        # calls. Swap and HSDP can change list boundaries, so keep each foreach
-        # region homogeneous while preserving the original parameter order.
-        foreach_groups = defaultdict(list)
-        for index, (grad, buffer) in enumerate(zip(grads, bufs)):
-            key = (grad.device, grad.dtype, buffer.device, buffer.dtype)
-            foreach_groups[key].append(index)
-
-        local_us = list(grads)
-        # PyTorch exposes foreach operators only through underscore-prefixed APIs.
-        # pylint: disable=protected-access
-        for indices in foreach_groups.values():
-            grouped_grads = [grads[index] for index in indices]
-            grouped_bufs = [bufs[index] for index in indices]
-            if mode == "vanilla":
-                # Match vanilla Muon while folding Nesterov into one lerp.
-                update_momentum = momentum1 ** 2 if nesterov else momentum1
-                grouped_us = torch._foreach_lerp(grouped_grads, grouped_bufs, weight=update_momentum)
-                torch._foreach_lerp_(grouped_bufs, grouped_grads, weight=1 - momentum2)
-            else:
-                grouped_us = torch._foreach_add(grouped_grads, grouped_bufs, alpha=momentum1)
-                torch._foreach_mul_(grouped_bufs, momentum2)
-                torch._foreach_add_(grouped_bufs, grouped_grads)
-                if nesterov:
-                    torch._foreach_mul_(grouped_us, momentum1)
-                    torch._foreach_add_(grouped_us, grouped_grads)
-            for index, update in zip(indices, grouped_us):
-                local_us[index] = update
-        # pylint: enable=protected-access
-        return local_us
-
     def _update_muon_momentum(
             self,
             group: Dict[str, Any],
             params: List[torch.Tensor],
+            *,
+            outputs: Optional[Dict[torch.Tensor, torch.Tensor]] = None,
     ) -> Dict[torch.nn.Parameter, torch.Tensor]:
         """Compute first-order momentum and return bfloat16 NS inputs."""
         momentum = group["momentum"]
@@ -875,19 +1374,47 @@ class Muon(BaseDistributedOptimizer):
             param_updates = dict(zip(valid_params, custom_updates))
             return param_updates
 
-        local_us = self._update_muon_momentum_foreach(
-            grads,
-            bufs,
-            momentum1,
-            momentum2,
-            group["nesterov"],
-            self._update_muon_momentum_mode,
-        )
+        if (getattr(self, "compute_backend", "native") in ("hyper_multicore", "distributed_mega_muon")
+                and self._update_muon_momentum_mode == "legacy" and group["nesterov"]
+                and all(g.dtype == b.dtype == torch.float32 and _supports_hmc_muon(g.device)
+                        for g, b in zip(grads, bufs))):
+            from hyper_multicore.experimental import muon_nesterov_step
 
-        local_us = [
-            update if update.dtype == torch.bfloat16 else update.to(torch.bfloat16)
-            for update in local_us
-        ]
+            if outputs is not None:
+                return {p: muon_nesterov_step(g, b, momentum1, momentum2, out=outputs[p])
+                        for p, g, b in zip(valid_params, grads, bufs)}
+            return {p: muon_nesterov_step(g, b, momentum1, momentum2) for p, g, b in zip(valid_params, grads, bufs)}
+
+        if self._update_muon_momentum_mode == "vanilla":
+            # Match vanilla implementation in Muon paper & PyTorch implementation:
+            # m_for_update = (1 - momentum1) * grad + momentum1 * m_old
+            # m_new = (1 - momentum2) * grad + momentum2 * m_old
+            # Fold the Nesterov interpolation into one lerp with momentum1 squared.
+            # pylint: disable=protected-access
+            update_momentum = momentum1 ** 2 if group["nesterov"] else momentum1
+            local_us = torch._foreach_lerp(grads, bufs, weight=update_momentum)
+            torch._foreach_lerp_(bufs, grads, weight=1 - momentum2)
+        elif self._update_muon_momentum_mode == "legacy":
+            # Match muon_update_core():
+            # m_for_update = grad + momentum1 * m_old
+            # m_new = grad + momentum2 * m_old
+            # pylint: disable=protected-access
+            local_us = torch._foreach_add(grads, bufs, alpha=momentum1)
+
+            torch._foreach_mul_(bufs, momentum2)
+            torch._foreach_add_(bufs, grads)
+
+            if group["nesterov"]:
+                torch._foreach_mul_(local_us, momentum1)
+                torch._foreach_add_(local_us, grads)
+        else:
+            raise ValueError(
+                "Muon._update_muon_momentum_mode must be 'vanilla' or 'legacy', "
+                f"got {self._update_muon_momentum_mode!r}"
+            )
+
+        if local_us[0].dtype != torch.bfloat16:
+            local_us = [update.to(torch.bfloat16) for update in local_us]
 
         param_updates = dict(zip(valid_params, local_us))
         return param_updates
@@ -913,6 +1440,8 @@ class Muon(BaseDistributedOptimizer):
             safe_batches = self._split_into_memory_safe_batches(p_list, shard_size=1)
 
             for sub_batch in safe_batches:
+                if self._apply_hmc_local_updates(group, sub_batch, param_to_ns_input):
+                    continue
                 updates_dict = self._compute_batched_ns_updates(
                     sub_batch, param_to_ns_input, group, no_shard=True
                 )
@@ -926,6 +1455,49 @@ class Muon(BaseDistributedOptimizer):
                 # pylint: disable=protected-access
                 apply_alpha = 1.0 if group["apply_lr_in_update"] else -lr
                 torch._foreach_add_(local_params, local_updates, alpha=apply_alpha)
+
+    def _apply_hmc_local_updates(self, group, params, ns_inputs) -> bool:
+        """Apply independent plain matrix updates directly from the NS outputs."""
+        backend = getattr(self, "compute_backend", "native")
+        local_experts = (
+            getattr(self, "local_expert_fused_ns", False) and backend in ("hyper_multicore", "distributed_mega_muon")
+            and group["ns_variant"] == "asym5" and group["ns_steps"] == 5 and group["ns_epsilon"] == 1e-10
+            and all(tuple(ns_inputs[p].shape) in _HMC_LOCAL_EXPERT_SHAPES for p in params)
+        )
+        if ((backend != "hyper_multicore" and not local_experts)
+                or self.ns_transform_fn is not None or self.reshape_fn is not None
+                or self.zeropower_fn is not None or self.momentum_update_fn is not None):
+            return False
+        weights = [to_local_if_dtensor(p.data) for p in params]
+        inputs = [ns_inputs[p] for p in params]
+        if (not all(w.shape == u.shape and w.dtype == torch.float32 and u.dtype == torch.bfloat16
+                    and (getattr(p, "local_shape", None) is None or tuple(p.local_shape) == tuple(w.shape))
+                    and u.is_contiguous() and (u.ndim == 2 or (u.ndim == 3 and u.size(1) != 1))
+                    and _supports_hmc_muon(w.device) for p, w, u in zip(params, weights, inputs))
+                or len({w.untyped_storage().data_ptr() for w in weights}) != len(weights)):
+            return False
+        from hyper_multicore.experimental import apply_muon_update_
+
+        if local_experts:
+            from hyper_multicore import newton_schulz
+
+            # Built-in momentum has produced independent BF16 input storage.
+            updates = (
+                newton_schulz(value, coefficients=_NS_ASYM5_COEFFS, epsilon=group["ns_epsilon"], reuse_input=True)
+                for value in inputs
+            )
+        else:
+            updates = self._compute_batched_ns_outputs_for_tensors(
+                inputs, group["ns_steps"], group["ns_variant"], group["ns_coefficients"], group["ns_epsilon"]
+            )
+        lr = group["lr"]
+        for weight, update in zip(weights, updates):
+            scale = compute_muon_slice_scale(update, group["matched_adamw_rms"], group["zero_rms_scale_mode"])
+            if group["apply_lr_in_update"]:
+                scale *= -lr
+            apply_muon_update_(weight, update, scale, 1 - lr * group["weight_decay"],
+                               1.0 if group["apply_lr_in_update"] else -lr, update_on_current_stream=True)
+        return True
 
     def _gather_and_compute_shard_updates(
             self,
@@ -1001,13 +1573,23 @@ class Muon(BaseDistributedOptimizer):
             gathered_inputs: Dict[torch.nn.Parameter, torch.Tensor],
             group: Dict[str, Any],
             shard_size: int,
+            *,
+            return_owner_outputs: bool = False,
+            scale_owner_outputs: bool = True,
     ) -> Dict[torch.nn.Parameter, torch.Tensor]:
         """Use the same NS shape groups for serial and overlapping shard batches."""
         my_updates: Dict[torch.nn.Parameter, torch.Tensor] = {}
         for params in self._group_by_shape(list(gathered_inputs)).values():
             for batch in self._split_into_memory_safe_batches(params, shard_size=shard_size):
-                updates = self._compute_batched_ns_updates(batch, gathered_inputs, group)
-                my_updates.update(updates)
+                if return_owner_outputs:
+                    # The transport can pack fresh NS results directly. No reshape callback is active.
+                    matrices = [gathered_inputs[p] for p in batch]
+                    outputs = self._plain_ns_outputs(matrices, group)
+                    if scale_owner_outputs:
+                        self._scale_ns_outputs(outputs, group)
+                    my_updates.update(zip(batch, outputs))
+                else:
+                    my_updates.update(self._compute_batched_ns_updates(batch, gathered_inputs, group))
         return my_updates
 
     def _process_shard_params(
@@ -1119,7 +1701,7 @@ class Muon(BaseDistributedOptimizer):
             )
 
         for reshaped_input in reshaped_inputs:
-            if reshaped_input.untyped_storage() is not working_input.untyped_storage():
+            if reshaped_input.untyped_storage().data_ptr() != working_input.untyped_storage().data_ptr():
                 raise ValueError("reshape_fn must return views that share storage with the working NS input tensor")
 
         return working_input, reshaped_inputs
@@ -1141,15 +1723,10 @@ class Muon(BaseDistributedOptimizer):
         _, reshaped_inputs = self._reshape_ns_input(param, working_input)
 
         def restore_view_updates(updates: List[torch.Tensor], output: torch.Tensor) -> None:
-            """Write reshaped NS updates back into the views and the working input.
-
-            Args:
-                updates: Reshaped Newton-Schulz updates.
-                output: Working buffer receiving the final update.
-            """
+            """Write reshaped NS updates back into the views and the working input."""
             for reshaped_input, update in zip(reshaped_inputs, updates):
                 reshaped_input.copy_(update.contiguous().view_as(reshaped_input))
-            if output.untyped_storage() is not working_input.untyped_storage():
+            if output.untyped_storage().data_ptr() != working_input.untyped_storage().data_ptr():
                 output.copy_(working_input)
 
         return working_input, NSInputTransform(tensors=reshaped_inputs, restore=restore_view_updates)
@@ -1213,12 +1790,27 @@ class Muon(BaseDistributedOptimizer):
             state["slice_sizes"].append(n_dim)
             state["shapes_info"].append((origin_shape, is_conv))
 
-        merged_input = torch.cat(state["inputs_3d"], dim=0)
+        parts = state["inputs_3d"]
+        if (getattr(self, "compute_backend", "native") in ("hyper_multicore", "distributed_mega_muon") and self.zeropower_fn is None
+                and len(parts) == 1 and parts[0].is_contiguous() and _supports_hmc_muon(parts[0].device)):
+            # Both built-in NS implementations normalize into fresh storage.
+            merged_input = parts[0]
+        else:
+            merged_input = torch.cat(parts, dim=0)
 
         if merged_input.shape[0] == 1:
             merged_input = merged_input.squeeze(0)
 
-        if self.zeropower_fn is None:
+        if self.zeropower_fn is not None:
+            merged_update = self.zeropower_fn(merged_input, steps=ns_steps)
+        elif (getattr(self, "compute_backend", "native") in ("hyper_multicore", "distributed_mega_muon")
+              and ns_variant == "asym5" and ns_steps == 5 and ns_epsilon == 1e-10
+              and merged_input.dtype == torch.bfloat16 and tuple(merged_input.shape) in _HMC_ASYM5_SHAPES
+              and _supports_hmc_muon(merged_input.device)):
+            from hyper_multicore import newton_schulz
+
+            merged_update = newton_schulz(merged_input, coefficients=_NS_ASYM5_COEFFS, epsilon=ns_epsilon)
+        else:
             merged_update = zeropower_via_newtonschulz5(
                 merged_input,
                 steps=ns_steps,
@@ -1226,8 +1818,6 @@ class Muon(BaseDistributedOptimizer):
                 epsilon=ns_epsilon,
                 ns_coefficients=ns_coefficients,
             )
-        else:
-            merged_update = self.zeropower_fn(merged_input, steps=ns_steps)
 
         if merged_input.dim() == 2:
             merged_update = merged_update.unsqueeze(0)
@@ -1298,6 +1888,19 @@ class Muon(BaseDistributedOptimizer):
             return self._compute_batched_ns_updates_fast(p_list, ns_inputs, group, no_shard)
         return self._compute_batched_ns_updates_with_transform(p_list, ns_inputs, group, no_shard)
 
+    def _plain_ns_outputs(self, matrices, group):
+        return self._compute_batched_ns_outputs_for_tensors(
+            matrices, group["ns_steps"], group["ns_variant"], group["ns_coefficients"], group["ns_epsilon"]
+        )
+
+    @staticmethod
+    def _scale_ns_outputs(updates, group):
+        for update in updates:
+            scale = compute_muon_slice_scale(update, group["matched_adamw_rms"], group["zero_rms_scale_mode"])
+            if group["apply_lr_in_update"]:
+                scale *= -group["lr"]
+            update.mul_(scale)
+
     def _compute_batched_ns_updates_fast(
             self,
             p_list: List[torch.nn.Parameter],
@@ -1323,22 +1926,15 @@ class Muon(BaseDistributedOptimizer):
                     reshaped_input
                 )
         for tensor_list in state["reshape_groups"].values():
-            updates = self._compute_batched_ns_outputs_for_tensors(
-                tensor_list, group["ns_steps"], group["ns_variant"], group["ns_coefficients"], group["ns_epsilon"]
-            )
+            updates = self._plain_ns_outputs(tensor_list, group)
+            self._scale_ns_outputs(updates, group)
             for reshaped_input, update in zip(tensor_list, updates):
-                scale = compute_muon_slice_scale(
-                    update, group["matched_adamw_rms"], zero_rms_scale_mode=group["zero_rms_scale_mode"]
-                )
-                if group["apply_lr_in_update"]:
-                    scale *= -group["lr"]
-                update.mul_(scale)
                 reshaped_input.copy_(update.contiguous().view_as(reshaped_input))
 
         for param in p_list:
             update = ns_inputs[param].view(state["origin_shapes"][param])
             working_input = state["working_inputs"][param]
-            if working_input.untyped_storage() is not update.untyped_storage():
+            if working_input.untyped_storage().data_ptr() != update.untyped_storage().data_ptr():
                 update.copy_(working_input)
             state["restored"][param] = update
         return state["restored"]
@@ -1413,7 +2009,9 @@ class Muon(BaseDistributedOptimizer):
 
         for p in p_list:
             reshaped_update = ns_inputs[p].view(state["origin_shapes"][p])
-            if state["working_inputs"][p].untyped_storage() is not reshaped_update.untyped_storage():
+
+            if (state["working_inputs"][p].untyped_storage().data_ptr()
+                    != reshaped_update.untyped_storage().data_ptr()):
                 reshaped_update.copy_(state["working_inputs"][p])
             state["restored"][p] = reshaped_update
 
@@ -1489,8 +2087,6 @@ class Muon(BaseDistributedOptimizer):
             self, packed: _PackedShardUpdates, group: Dict[str, Any], hsdp_assign: HSDPGroupAssignment,
     ) -> None:
         """Apply the local shard of each update after its broadcast completes."""
-        lr = group["lr"]
-        weight_decay = group["weight_decay"]
         all_local_params: List[torch.Tensor] = []
         all_update_shards: List[torch.Tensor] = []
         for pack_buffer, param_offsets in packed.values():
@@ -1506,11 +2102,41 @@ class Muon(BaseDistributedOptimizer):
                 local_param = to_local_if_dtensor(p.data)
                 all_local_params.append(local_param)
                 if update_to_apply.device != local_param.device:
-                    # CPU offload: updates were broadcast on the accelerator
-                    # while the parameter local lives on host.
                     update_to_apply = update_to_apply.to(local_param.device)
                 all_update_shards.append(update_to_apply.view(local_param.shape))
 
+        self._update_local_shards(all_local_params, all_update_shards, group)
+
+    @staticmethod
+    def _apply_owner_updates(
+            weights, updates, shapes, group, *,
+            current_stream_owners: Sequence[int] = (),
+            allow_strided_local: bool = False,
+    ) -> None:
+        """Apply each owner result with its full matrix scale on the destination rank."""
+        from hyper_multicore.experimental import apply_muon_update_
+
+        lr = group["lr"]
+        decay = 1.0 - lr * group["weight_decay"]
+        inline_lr = group["apply_lr_in_update"]
+        alpha = 1.0 if inline_lr else -lr
+        for index, (weight, update, shape) in enumerate(zip(weights, updates, shapes, strict=True)):
+            scale = _muon_scale_for_shape(shape, group["matched_adamw_rms"], group["zero_rms_scale_mode"])
+            if inline_lr:
+                scale *= -lr
+            if index in current_stream_owners and allow_strided_local:
+                apply_muon_update_(weight, update, scale, decay, alpha,
+                                   update_on_current_stream=True, allow_strided_update=True)
+            elif index in current_stream_owners:
+                apply_muon_update_(weight, update, scale, decay, alpha, update_on_current_stream=True)
+            else:
+                apply_muon_update_(weight, update, scale, decay, alpha)
+
+    @staticmethod
+    def _update_local_shards(all_local_params, all_update_shards, group) -> None:
+        """Apply one decoupled decay and the already scaled updates to the local parameters."""
+        lr = group["lr"]
+        weight_decay = group["weight_decay"]
         if not all_local_params:
             return
 
@@ -1526,6 +2152,9 @@ class Muon(BaseDistributedOptimizer):
 
     def _build_param_shard_metadata(self) -> None:
         """Build shard metadata once during optimizer init."""
+        self._distributed_plans = {}
+        self._distributed_edp2_cuts = {}
+        self._dense_return_plans: Dict[Tuple[torch.nn.Parameter, ...], Optional[DenseShardReturnPlan]] = {}
         self._param_shard_metadata: Dict[torch.nn.Parameter, ParamShardMeta] = {}
 
         for _, hsdp_groups in self._hsdp_grouping.values():
