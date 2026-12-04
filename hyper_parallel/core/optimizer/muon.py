@@ -319,6 +319,7 @@ _MUON_ADVANCED_DEFAULTS: Dict[str, Any] = {
     "distributed_early_offload": False,
     "distributed_split_expert_swap": False,
     "distributed_split_swap_copies": False,
+    "distributed_dense_tail_overlap": False,
     "distributed_reuse_w13_input": False,
     "distributed_owner_return_same_stream": False,
     "local_expert_fused_ns": False,
@@ -352,6 +353,7 @@ class _MuonAdvancedOptions:
     distributed_early_offload: bool
     distributed_split_expert_swap: bool
     distributed_split_swap_copies: bool
+    distributed_dense_tail_overlap: bool
     distributed_reuse_w13_input: bool
     distributed_owner_return_same_stream: bool
     local_expert_fused_ns: bool
@@ -586,6 +588,8 @@ class Muon(BaseDistributedOptimizer):
                 the EDP2 resident layout and the packed EDP4 expert layout.
             distributed_split_swap_copies: Run packed H2D and D2H on separate streams
                 with the same number of staging arenas.
+            distributed_dense_tail_overlap: Finish remaining FSDP64 owner work before waiting
+                for the first independent EDP4 expert upload. Uses separate packed copy streams.
             distributed_reuse_w13_input: Reuse private owner input storage for eligible
                 A3 W13 NS results. Requires distributed_owner_epilogue and HyperMulticore support.
             distributed_owner_return_same_stream: Avoid allocator stream registration for the
@@ -659,6 +663,7 @@ class Muon(BaseDistributedOptimizer):
                                    ("distributed_early_offload", "distributed_mega_muon"),
                                    ("distributed_split_expert_swap", "distributed_mega_muon"),
                                    ("distributed_split_swap_copies", "distributed_mega_muon"),
+                                   ("distributed_dense_tail_overlap", "distributed_split_swap_copies"),
                                    ("distributed_reuse_w13_input", "distributed_owner_epilogue"),
                                    ("distributed_owner_return_same_stream", "distributed_owner_epilogue"),
                                    ("distributed_strided_owner_return", "distributed_owner_return_same_stream"),

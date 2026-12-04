@@ -1171,6 +1171,23 @@ class TestMuonLogicalSchedule(unittest.TestCase):
             pipeline._push_shard(1, key, unit, batch)
             self.assertEqual(trace, ["momentum", "owner compute", "release"])
 
+    def test_dense_owner_tail_runs_before_the_first_expert_prefetch_wait(self):
+        """Retire dense owner work once when the next assignment uses the independent EDP4 group."""
+        pipeline = _MuonCrossPartitionPipeline(SimpleNamespace(optimizer=object()), mock.Mock())
+        dense_group, expert_group = mock.sentinel.fsdp, mock.sentinel.edp
+        dense = SimpleNamespace(engine=SimpleNamespace(group=dense_group, finish=mock.Mock()))
+        pipeline._distributed = dense
+        assignment = SimpleNamespace(is_replicated=True, shard_pgs=(expert_group,))
+        unit = SimpleNamespace(hsdp_assign=assignment)
+        with mock.patch("hyper_parallel.core.optimizer.swap_muon.dist.get_world_size",
+                        side_effect={dense_group: 64, expert_group: 4}.__getitem__):
+            self.assertFalse(pipeline.finish_dense_before_experts([unit]))
+            dense.engine.finish.assert_not_called()
+            assignment.is_replicated = False
+            self.assertTrue(pipeline.finish_dense_before_experts([unit]))
+            self.assertFalse(pipeline.finish_dense_before_experts([unit]))
+            dense.engine.finish.assert_called_once_with()
+
     def test_cross_partition_pipeline_accepts_zero_transfer_rank(self):
         """Missing local swap state does not select a different collective schedule."""
         param = torch.nn.Parameter(torch.ones(2, 2))

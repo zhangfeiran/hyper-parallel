@@ -602,15 +602,21 @@ class MuonSwapAdapter(StateSwapAdapter):
         )
         resident = _ResidentDenseMuon(pipeline, batch_lists, windows) if windows else None
         try:
-            if resident is None:
-                self.runtime.run_delayed_pipeline(
-                    batch_lists, step_context, pipeline.consume_batch, pipeline.finish,
-                    split_copies=self.optimizer.distributed_split_swap_copies,
-                )
-            else:
+            if resident is not None:
                 self.runtime.run_delayed_packed_pipeline(
                     batch_lists, step_context, resident.consume_batch, pipeline.finish,
                     before_prefetch_wait=resident.run_window,
+                    split_copies=self.optimizer.distributed_split_swap_copies,
+                )
+            elif self.optimizer.distributed_dense_tail_overlap and self.runtime.packed_enabled:
+                self.runtime.run_delayed_packed_pipeline(
+                    batch_lists, step_context, pipeline.consume_batch, pipeline.finish,
+                    before_prefetch_wait=lambda index: pipeline.finish_dense_before_experts(batch_lists[index]),
+                    split_copies=True,
+                )
+            else:
+                self.runtime.run_delayed_pipeline(
+                    batch_lists, step_context, pipeline.consume_batch, pipeline.finish,
                     split_copies=self.optimizer.distributed_split_swap_copies,
                 )
         except Exception:
@@ -1079,6 +1085,17 @@ class _MuonCrossPartitionPipeline:
             and optimizer.reshape_fn is None and optimizer.ns_transform_fn is None and optimizer.post_update_fn is None
             and any(slot.swappable for slot in unit.slots)
         )
+
+    def finish_dense_before_experts(self, units: Sequence[MuonSwapUnit]) -> bool:
+        """Retire the FSDP64 owner pipeline while packed EDP4 state is being uploaded."""
+        active = self._distributed
+        assignment = units[0].hsdp_assign if units else None
+        if active is None or assignment is None or assignment.is_replicated or len(assignment.shard_pgs) != 1:
+            return False
+        if dist.get_world_size(active.engine.group) != 64 or dist.get_world_size(assignment.shard_pgs[0]) != 4:
+            return False
+        self._flush_segment()
+        return True
 
     def _plan_operations(
             self,
