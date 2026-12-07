@@ -18,6 +18,7 @@
 import math
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
 from itertools import accumulate, chain, groupby
@@ -721,6 +722,7 @@ class Muon(BaseDistributedOptimizer):
         self.overlap_shard_comm = advanced.overlap_shard_comm or compute_backend == "distributed_mega_muon"
         self.dense_shard_return = advanced.dense_shard_return
         self.distributed_owner_policy = advanced.distributed_owner_policy
+        self._pending_gradient_scales: Optional[Dict[torch.nn.Parameter, float]] = None
         self.reset_optimizer_parameters()
 
     def reset_optimizer_parameters(self) -> None:
@@ -1330,6 +1332,27 @@ class Muon(BaseDistributedOptimizer):
             self.shard_assignments_by_group[group_idx] = shard_hsdp_assignments
             self.shard_params_by_group[group_idx] = shard_params
 
+    @contextmanager
+    def scale_gradients_in_momentum(
+            self, scales: Dict[torch.nn.Parameter, float],
+    ) -> Iterator[None]:
+        """Consume precomputed FP32 clipping scales within one Muon update.
+
+        Scales are keyed by locally updated parameters. The caller leaves their
+        gradients unscaled and completes one optimizer step inside the context.
+        """
+        if self._pending_gradient_scales is not None:
+            raise RuntimeError("Muon already has a gradient scaling context")
+        if any(param.grad is None or not math.isfinite(scale) for param, scale in scales.items()):
+            raise ValueError("Muon gradient scaling requires active gradients and finite scales")
+        self._pending_gradient_scales = dict(scales)
+        try:
+            yield
+            if self._pending_gradient_scales:
+                raise RuntimeError(f"Muon left {len(self._pending_gradient_scales)} gradient scales unused")
+        finally:
+            self._pending_gradient_scales = None
+
     def _update_muon_momentum(
             self,
             group: Dict[str, Any],
@@ -1363,6 +1386,29 @@ class Muon(BaseDistributedOptimizer):
 
         grads = [to_local_if_dtensor(grad) for grad in grads]
         bufs = [to_local_if_dtensor(buffer) for buffer in bufs]
+        pending = self._pending_gradient_scales
+        scales = [pending.pop(param, 1.0) for param in valid_params] if pending else None
+
+        if (self.momentum_update_fn is None
+                and getattr(self, "compute_backend", "native") in ("hyper_multicore", "distributed_mega_muon")
+                and self._update_muon_momentum_mode == "legacy" and group["nesterov"]
+                and all(g.dtype == b.dtype == torch.float32 and _supports_hmc_muon(g.device)
+                        for g, b in zip(grads, bufs))):
+            from hyper_multicore.experimental import muon_nesterov_step
+
+            if scales is not None:
+                return {
+                    p: muon_nesterov_step(g, b, momentum1, momentum2,
+                                         out=outputs[p] if outputs is not None else None, grad_scale=scale)
+                    for p, g, b, scale in zip(valid_params, grads, bufs, scales)
+                }
+            if outputs is not None:
+                return {p: muon_nesterov_step(g, b, momentum1, momentum2, out=outputs[p])
+                        for p, g, b in zip(valid_params, grads, bufs)}
+            return {p: muon_nesterov_step(g, b, momentum1, momentum2) for p, g, b in zip(valid_params, grads, bufs)}
+
+        if scales is not None:
+            grads = [grad.mul(scale) if scale != 1.0 else grad for grad, scale in zip(grads, scales)]
         if self.momentum_update_fn is not None:
             custom_updates = list(self.momentum_update_fn(grads, bufs, momentum1, momentum2, group["nesterov"]))
             if len(custom_updates) != len(valid_params):
@@ -1373,17 +1419,6 @@ class Muon(BaseDistributedOptimizer):
             custom_updates = [update.to(torch.bfloat16) for update in custom_updates]
             param_updates = dict(zip(valid_params, custom_updates))
             return param_updates
-
-        if (getattr(self, "compute_backend", "native") in ("hyper_multicore", "distributed_mega_muon")
-                and self._update_muon_momentum_mode == "legacy" and group["nesterov"]
-                and all(g.dtype == b.dtype == torch.float32 and _supports_hmc_muon(g.device)
-                        for g, b in zip(grads, bufs))):
-            from hyper_multicore.experimental import muon_nesterov_step
-
-            if outputs is not None:
-                return {p: muon_nesterov_step(g, b, momentum1, momentum2, out=outputs[p])
-                        for p, g, b in zip(valid_params, grads, bufs)}
-            return {p: muon_nesterov_step(g, b, momentum1, momentum2) for p, g, b in zip(valid_params, grads, bufs)}
 
         if self._update_muon_momentum_mode == "vanilla":
             # Match vanilla implementation in Muon paper & PyTorch implementation:

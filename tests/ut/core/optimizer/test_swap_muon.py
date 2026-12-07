@@ -416,6 +416,56 @@ class TestMuonSwapAdapter(unittest.TestCase):
         self.assertEqual([len(unit.slots) for unit in units], [2, 1])
         self.assertNotIn(params[-1], opt.state)
 
+    def test_swap_muon_consumes_unmaterialized_gradient_scales(self):
+        """Match pre-scaled Muon gradients without modifying the caller's buffer."""
+        param = torch.nn.Parameter(torch.arange(16.0).view(4, 4))
+        reference = torch.nn.Parameter(param.detach().clone())
+        grad = torch.linspace(-1, 1, 16).view(4, 4)
+        param.grad = grad.clone()
+        reference.grad = grad.mul(0.137)
+        opt = _muon([param])
+        control = _muon([reference])
+        wrapped = swap_muon(opt, _swap_config())
+
+        with opt.scale_gradients_in_momentum({param: 0.137}):
+            wrapped.step()
+        control.step()
+
+        torch.testing.assert_close(param, reference, rtol=0, atol=0)
+        torch.testing.assert_close(
+            opt.state[param]["momentum_buffer"], control.state[reference]["momentum_buffer"], rtol=0, atol=0,
+        )
+        torch.testing.assert_close(param.grad, grad, rtol=0, atol=0)
+
+        with self.assertRaisesRegex(RuntimeError, "gradient scales unused"):
+            with opt.scale_gradients_in_momentum({param: 0.137}):
+                pass
+        with opt.scale_gradients_in_momentum({param: 1.0}):
+            wrapped.step()
+
+    def test_narrow_swap_places_resident_dense_work_before_expert_prefetch_waits(self):
+        """Schedule dense assignments in order without extending expert residency."""
+        param = torch.nn.Parameter(torch.ones(4, 4))
+        opt = _muon([param], compute_backend="distributed_mega_muon", distributed_resident_overlap=True)
+        adapter, _ = _adapter(opt, packed_swap=True, min_numel=4)
+        expert = _make_assignment([param], is_shard=True)
+        dense = _make_assignment([param], is_shard=True)
+        expert.replicate_sizes = dense.replicate_sizes = ()
+        expert.shard_pgs = (mock.sentinel.expert_group,)
+        dense.shard_pgs = (mock.sentinel.dense_group,)
+        batches = []
+        for index in range(9):
+            assignment = expert if index < 6 else dense
+            unit = MuonSwapUnit([param], [], (0, "hsdp", index, 0), 64, assignment)
+            if assignment is expert:
+                unit.shard_batch = _ShardBatch(0, expert, [param], False)
+            batches.append([unit])
+
+        widths = {mock.sentinel.expert_group: 2, mock.sentinel.dense_group: 32}
+        with mock.patch("hyper_parallel.core.optimizer.swap_muon.dist.get_world_size", side_effect=widths.__getitem__), \
+                mock.patch.object(opt, "_equal_shard_axis", return_value=1):
+            self.assertEqual(adapter._resident_dense_window_plan(batches), {0: (6,), 2: (7,), 4: (8,)})
+
     def test_unsharded_assignment_uses_the_inner_ns_batch_boundaries(self):
         """An unsharded assignment splits into the same batches NS would use."""
         params = [torch.nn.Parameter(torch.ones(8, 8)) for _ in range(3)]

@@ -565,7 +565,8 @@ class MuonSwapAdapter(StateSwapAdapter):
             for batch in planned
         ]
         if (len(batches) == 12 and self.config.swap_times >= 16 and self.optimizer.distributed_split_expert_swap
-                and all(len(batch) == 2 for batch in batches[:4])):
+                and all(len(batch) == 2 for batch in batches[:4])
+                and all(unit.shard_batch is None for unit in units)):
             split = [[unit] for batch in batches[:4] for unit in batch] + batches[4:]
             if self._resident_dense_window_plan(split):
                 return split
@@ -631,6 +632,8 @@ class MuonSwapAdapter(StateSwapAdapter):
                 or opt.reshape_fn is not None or opt.zeropower_fn is not None or opt.ns_transform_fn is not None
                 or opt.post_update_fn is not None):
             return {}
+        if any(unit.shard_batch is not None for batch in batches for unit in batch):
+            return self._narrow_resident_dense_windows(batches)
         if len(batches) == 12:
             transferred = 4
         elif len(batches) == 16 and opt.distributed_split_expert_swap:
@@ -665,6 +668,49 @@ class MuonSwapAdapter(StateSwapAdapter):
         if transferred == 8:
             return {0: (10, 11), 2: (12, 13), 4: (14, 15)}
         return {0: (6, 7), 2: (8, 9), 3: (10, 11)}
+
+    def _narrow_resident_dense_windows(self, batches):
+        """Cover the leading and arena-reuse prefetch waits with resident FSDP32 work."""
+        experts, dense = [], []
+        min_numel = self.config.min_numel
+        for index, batch in enumerate(batches):
+            if not batch:
+                return {}
+            widths = set()
+            transfers = False
+            for unit in batch:
+                assignment = unit.hsdp_assign
+                if (assignment is None or assignment.is_replicated or not assignment.is_shard
+                        or len(assignment.shard_pgs) != 1):
+                    return {}
+                width = dist.get_world_size(assignment.shard_pgs[0])
+                widths.add(width)
+                params = unit.shard_batch.params if unit.shard_batch is not None else assignment.owned_params
+                for param in params:
+                    if param.dtype != torch.float32 or self.optimizer._equal_shard_axis(param, width) is None:
+                        return {}
+                    transfers |= param.numel() // width >= min_numel
+            if widths == {2} and not dense:
+                if transfers:
+                    experts.append(index)
+            elif widths == {32} and not transfers:
+                dense.append(index)
+            else:
+                return {}
+
+        # With two arenas the first batch and every other reuse are the most
+        # useful places to run independent work. Preserve dense collective order.
+        targets = experts[::2][:len(dense)]
+        if not targets:
+            return {}
+        size, extra = divmod(len(dense), len(targets))
+        windows = {}
+        start = 0
+        for offset, target in enumerate(targets):
+            end = start + size + int(offset < extra)
+            windows[target] = tuple(dense[start:end])
+            start = end
+        return windows
 
     def _supports_cross_partition_pipeline(
             self,
