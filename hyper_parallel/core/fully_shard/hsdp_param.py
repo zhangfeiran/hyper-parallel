@@ -17,7 +17,9 @@
 # ============================================================================
 """HSDP parameter"""
 # pylint: disable=W0212
+import os
 from dataclasses import dataclass
+from importlib.util import find_spec
 from typing import Callable, List, Optional, cast
 
 import torch
@@ -94,6 +96,11 @@ class AllGatherCommCtx:
 
     allgather_output: Optional[torch.Tensor] = None
     allgather_handle: Optional[dist.Work] = None
+
+
+# The A3 size sweep first favors a separate Triton launch at 64 MiB of BF16 input.
+_DIRECT_NPU_MIN_ELEMENTS = 32 * 1024**2
+_DIRECT_NPU_CAST_PACK = os.environ.get("HP_FSDP_DIRECT_NPU_CAST_PACK") == "1" and find_spec("triton") is not None
 
 
 class ParameterHookMigrator:
@@ -1138,6 +1145,36 @@ class HSDPParamV2:
         self._assert_in_states(ShardedState.UNSHARDED)
         self.to_sharded()
 
+    def _pack_nonzero_dim_grad(self, shard_dim: int) -> None:
+        """Pack the input to reduce-scatter in destination-rank order."""
+        reduce_dtype = self.reduce_comm_dtype(self._grad)
+        if (
+            shard_dim == 1 and self._grad.ndim == 3 and self._grad.is_contiguous()
+            and self._grad.dtype == torch.bfloat16 and reduce_dtype == torch.float32
+            and self._grad.size(1) % self.shard_world_size == 0
+        ):
+            # [experts, ranks * rows, cols] -> [ranks, experts, rows, cols].
+            # Convert the permuted view directly into the contiguous collective input.
+            if (
+                _DIRECT_NPU_CAST_PACK and self._grad.device.type == "npu"
+                and _DIRECT_NPU_MIN_ELEMENTS <= self._grad.numel() < 2**31
+            ):
+                from torch_npu import get_npu_format
+
+                if get_npu_format(self._grad) in (0, 2):
+                    from ._npu_cast_pack import pack
+
+                    self._grad = pack(self._grad, self.shard_world_size)
+                    return
+            rows = self._grad.size(1) // self.shard_world_size
+            ordered = self._grad.unflatten(1, (self.shard_world_size, rows)).transpose(0, 1)
+            self._grad = ordered.to(dtype=reduce_dtype, memory_format=torch.contiguous_format).view(-1)
+            return
+
+        self._grad = self._grad.to(reduce_dtype)
+        chunks = torch.chunk(self._grad, self.shard_world_size, dim=shard_dim)
+        self._grad = torch.cat(chunks, dim=0).contiguous().view(-1)
+
     def reduce_scatter_grad(
         self,
         async_op: bool = True,
@@ -1167,21 +1204,18 @@ class HSDPParamV2:
         else:
             self._grad = self.unsharded_grad_data
             self.unsharded_param.grad = None
-        self._grad = self._grad.to(self.reduce_comm_dtype(self._grad))
         shard_dim = self.hsdp_placement.dim
-        if self.shard_world_size <= 1:
-            self._grad = self._grad.contiguous().view(-1)
-        elif shard_dim != 0:
-            grad_chunks = torch.chunk(self._grad, self.shard_world_size, dim=shard_dim)
-            self._grad = torch.cat(grad_chunks, dim=0).contiguous().view(-1)
-            grad_chunks = None
+        if self.shard_world_size > 1 and shard_dim != 0:
+            self._pack_nonzero_dim_grad(shard_dim)
         else:
-            padded_unsharded_dim0 = self.padded_sharded_param_size[0] * self.shard_world_size
-            if self._grad.size(0) != padded_unsharded_dim0:
-                padded_unsharded_size = torch.Size((padded_unsharded_dim0, *self._grad.shape[1:]))
-                padded_grad = self._grad.new_zeros(padded_unsharded_size)
-                padded_grad.narrow(0, 0, self._grad.size(0)).copy_(self._grad)
-                self._grad = padded_grad
+            self._grad = self._grad.to(self.reduce_comm_dtype(self._grad))
+            if self.shard_world_size > 1:
+                padded_unsharded_dim0 = self.padded_sharded_param_size[0] * self.shard_world_size
+                if self._grad.size(0) != padded_unsharded_dim0:
+                    padded_unsharded_size = torch.Size((padded_unsharded_dim0, *self._grad.shape[1:]))
+                    padded_grad = self._grad.new_zeros(padded_unsharded_size)
+                    padded_grad.narrow(0, 0, self._grad.size(0)).copy_(self._grad)
+                    self._grad = padded_grad
             self._grad = self._grad.contiguous().view(-1)
         apply_gradient_scaling_factor(self._grad, self.gradient_scaling_factor)
 
