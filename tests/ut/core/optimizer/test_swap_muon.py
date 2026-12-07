@@ -1115,8 +1115,38 @@ class TestMuonLogicalSchedule(unittest.TestCase):
             batches[-1].params[-1] = batches[0].params[0]
             self.assertIsNone(Muon._coalesce_fsdp64_owner_batches(optimizer, batches, torch.device("cpu")))
 
-    def test_edp4_splits_only_independent_expert_partitions(self):
-        """Permit the EDP4 packed layout through the usual optimizer constructor."""
+    def test_fsdp32_dense_coalesce_uses_the_regular_packed_pipeline(self):
+        """One packed partition can issue a single owner batch for two dense groups."""
+        group = mock.sentinel.fsdp
+        assignment = SimpleNamespace(shard_pgs=(group,), is_replicated=False)
+        mode = {"ns_variant": "asym5", "ns_steps": 5, "ns_epsilon": 1e-10}
+        optimizer = SimpleNamespace(
+            compute_backend="distributed_mega_muon", distributed_dense_coalesce=True,
+            reshape_fn=None, zeropower_fn=None, ns_transform_fn=None, momentum_update_fn=None,
+            post_update_fn=None, param_groups=[mode], _equal_shard_axis=mock.Mock(return_value=0),
+            _coalesce_fsdp64_owner_batches=mock.Mock(return_value=None),
+        )
+        optimizer._coalesce_dense_owner_batches = Muon._coalesce_dense_owner_batches.__get__(optimizer)
+        shards = [
+            _ShardBatch(0, assignment, [
+                SimpleNamespace(shape=(12288, 4096), dtype=torch.float32) for _ in range(11)
+            ], True) for _ in range(2)
+        ]
+        key = (torch.device("cpu"), (group,), ())
+        adapter = SimpleNamespace(optimizer=optimizer, _shard_pipeline_key=mock.Mock(return_value=key),
+                                  _iter_shard_batches=lambda units: iter([units[0]]))
+        pipeline = _MuonCrossPartitionPipeline(adapter, mock.Mock())
+        with (mock.patch("hyper_parallel.core.optimizer.muon._supports_hmc_muon", return_value=True),
+              mock.patch("hyper_parallel.core.optimizer.muon.dist.get_world_size", return_value=32)):
+            merged, = pipeline._plan_operations(0, shards)
+            self.assertEqual(merged[3].params, shards[0].params + shards[1].params)
+            self.assertEqual(merged[3].compute_owners, (*range(11), *range(16, 27)))
+
+            optimizer.distributed_dense_coalesce = False
+            self.assertEqual(len(pipeline._plan_operations(0, shards)), 2)
+
+    def test_splits_only_independent_edp2_and_edp4_expert_partitions(self):
+        """Split packed expert staging even when there is no resident overlap window."""
         param = torch.nn.Parameter(torch.ones(2, 2))
         optimizer = _muon([param], compute_backend="distributed_mega_muon", distributed_dense_coalesce=True,
                           distributed_split_expert_swap=True, distributed_split_swap_copies=True)
@@ -1132,9 +1162,12 @@ class TestMuonLogicalSchedule(unittest.TestCase):
         w13, w2 = unit((8, 2816, 4096)), unit((8, 4096, 1408))
         mixed = [unit((4096, 12288)), w2]
         replicated = [unit((8, 4096, 1408), replicated=True), w13]
-        with mock.patch("hyper_parallel.core.optimizer.swap_muon.dist.get_world_size", return_value=4):
-            output = MuonSwapAdapter._split_edp4_packed_batches([[w13, w2], mixed, replicated])
-        self.assertEqual(output, [[w13], [w2], mixed, replicated])
+        for size in (2, 4, 8):
+            with (self.subTest(size=size),
+                  mock.patch("hyper_parallel.core.optimizer.swap_muon.dist.get_world_size", return_value=size)):
+                output = MuonSwapAdapter._split_packed_expert_batches([[w13, w2], mixed, replicated])
+                expected = [[w13], [w2], mixed, replicated] if size in (2, 4) else [[w13, w2], mixed, replicated]
+                self.assertEqual(output, expected)
 
     def test_early_release_follows_distinct_momentum_input_preparation(self):
         """Use the owner input callback to release state before owner compute."""

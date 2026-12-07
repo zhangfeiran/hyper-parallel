@@ -533,16 +533,16 @@ class MuonSwapAdapter(StateSwapAdapter):
         if self.optimizer.distributed_dense_coalesce and self.runtime.packed_enabled:
             batches = self._coalesce_fsdp64_partitions(batches)
         if self.optimizer.distributed_split_expert_swap and self.config.swap_times >= 16 and self.runtime.packed_enabled:
-            batches = self._split_edp4_packed_batches(batches)
+            batches = self._split_packed_expert_batches(batches)
         return batches
 
     @staticmethod
-    def _split_edp4_packed_batches(batches):
-        """Trim staging by separating independent EDP4 expert update units."""
+    def _split_packed_expert_batches(batches):
+        """Trim staging by separating independent EDP2 or EDP4 expert update units."""
         def expert_unit(unit):
             assignment = unit.hsdp_assign
             return (assignment is not None and assignment.is_shard and not assignment.is_replicated
-                    and len(assignment.shard_pgs) == 1 and dist.get_world_size(assignment.shard_pgs[0]) == 4
+                    and len(assignment.shard_pgs) == 1 and dist.get_world_size(assignment.shard_pgs[0]) in (2, 4)
                     and assignment.owned_params
                     and all(tuple(param.shape) in (_HMC_W13_SHAPE, _HMC_W2_SHAPE)
                             for param in assignment.owned_params))
@@ -1122,7 +1122,7 @@ class _MuonCrossPartitionPipeline:
             merged = self.optimizer._coalesce_fsdp64_owner_batches([item[3] for item in operations], key[0])
             if merged is not None:
                 return [("shard", key, unit, merged)]
-        if self.coalesce_dense and len(operations) == 2:
+        if (self.coalesce_dense or self.optimizer.distributed_dense_coalesce) and len(operations) == 2:
             first, second = operations
             if first[0] == second[0] == "shard" and first[1] == second[1]:
                 merged = self.optimizer._coalesce_dense_owner_batches(first[3], second[3], first[1][0])

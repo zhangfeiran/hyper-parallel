@@ -577,15 +577,15 @@ class Muon(BaseDistributedOptimizer):
             distributed_owner_epilogue: Fuse update scaling and parameter writeback for contiguous owner returns.
             distributed_resident_overlap: Schedule independent resident dense owner work during expert state transfers
                 for the supported A3 packed geometry.
-            distributed_dense_coalesce: Combine adjacent large A3 dense batches. FSDP32 needs resident
-                overlap. FSDP64 can coalesce small packed partitions using distinct owners.
+            distributed_dense_coalesce: Combine adjacent large A3 dense batches using distinct owners.
+                FSDP32 can coalesce two batches within a swap partition or resident window.
             distributed_w13_wave_overlap: Dispatch and return W13 in four-expert waves for eligible
                 A3 EDP2 owner batches. Requires distributed_owner_epilogue.
             distributed_early_offload: Release packed sharded momentum once the last independent BF16
                 inputs have been enqueued. Custom momentum and replica callbacks retain the usual fence.
             distributed_split_expert_swap: Split the transferred HY106 expert partitions into
                 single HSDP assignments to limit the size of each packed staging arena. Supports
-                the EDP2 resident layout and the packed EDP4 expert layout.
+                the EDP2 resident layout and the packed EDP2 and EDP4 expert layouts.
             distributed_split_swap_copies: Run packed H2D and D2H on separate streams
                 with the same number of staging arenas.
             distributed_dense_tail_overlap: Finish remaining FSDP64 owner work before waiting
@@ -1063,9 +1063,12 @@ class Muon(BaseDistributedOptimizer):
         return dim
 
     def _coalesce_dense_owner_batches(self, first, second, device):
-        """Give each large resident matrix a distinct FSDP32 compute owner."""
+        """Give each large matrix in one FSDP32 window a distinct compute owner."""
         assignment = first.assignment
-        if (first.group_idx != second.group_idx or not first.last_in_assignment or not second.last_in_assignment
+        if (self.compute_backend != "distributed_mega_muon" or self.reshape_fn is not None
+                or self.zeropower_fn is not None or self.ns_transform_fn is not None
+                or self.momentum_update_fn is not None or self.post_update_fn is not None
+                or first.group_idx != second.group_idx or not first.last_in_assignment or not second.last_in_assignment
                 or assignment.is_replicated or second.assignment.is_replicated
                 or assignment.shard_pgs != second.assignment.shard_pgs or len(assignment.shard_pgs) != 1
                 or len(first.params) != 11 or len(second.params) != 11
