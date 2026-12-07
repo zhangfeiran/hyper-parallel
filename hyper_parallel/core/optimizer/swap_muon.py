@@ -30,6 +30,8 @@ import torch.distributed as dist
 
 from hyper_parallel.core.optimizer.muon import (
     Muon,
+    _HMC_W13_SHAPE,
+    _HMC_W2_SHAPE,
     _supports_hmc_muon,
     _DistributedMuonRun,
     _ShardBatch,
@@ -79,6 +81,8 @@ class MuonSwapUnit:
             flush the bare schedule issues.
         logical_device: Device shared by the logical parameters before
             rank-local ownership and gradient filtering.
+        shard_batch: Existing native shard batch when an expert assignment
+            covers more than one packed residency window.
     """
 
     params: List[torch.nn.Parameter]
@@ -89,6 +93,7 @@ class MuonSwapUnit:
     post_update_params: Tuple[torch.nn.Parameter, ...] = ()
     flushes_broadcast: bool = False
     logical_device: Optional[torch.device] = None
+    shard_batch: Optional[_ShardBatch] = None
 
     @property
     def group_index(self) -> int:
@@ -372,11 +377,22 @@ class MuonSwapAdapter(StateSwapAdapter):
     ) -> List[MuonSwapUnit]:
         """Build the units for one HSDP assignment, in assignment order.
 
-        Sharded assignments stay atomic because the shard executor consumes the
-        entire assignment. For unsharded assignments, every rank derives all
-        owners' NS batches before selecting its own local batch.
+        An eligible expert assignment can transfer state at the boundaries of
+        its existing native NS batches. Other sharded assignments stay atomic.
+        For unsharded assignments, every rank derives all owners' NS batches
+        before selecting its own local batch.
         """
         if hsdp_assign.is_shard:
+            batches = self._packed_expert_shard_batches(group_index, hsdp_assign)
+            if batches:
+                units = []
+                for index, batch in enumerate(batches):
+                    unit = self._make_unit(
+                        (group_index, _HSDP, assignment_index, index), batch.params, batch.params, hsdp_assign,
+                    )
+                    unit.shard_batch = batch
+                    units.append(unit)
+                return units
             return [
                 self._make_unit(
                     (group_index, _HSDP, assignment_index, 0),
@@ -414,6 +430,31 @@ class MuonSwapAdapter(StateSwapAdapter):
                 flushes_broadcast=index == batch_count - 1,
             ))
         return units
+
+    def _packed_expert_shard_batches(
+            self,
+            group_index: int,
+            assignment: HSDPGroupAssignment,
+    ) -> List[_ShardBatch]:
+        """Retain the rank-independent EDP2 plan while narrowing its state transfers."""
+        opt = self.optimizer
+        if (not opt.distributed_split_expert_swap or not opt.distributed_early_offload
+                or opt.compute_backend != "distributed_mega_muon" or not self.runtime.packed_enabled
+                or assignment.is_replicated or len(assignment.shard_pgs) != 1 or not assignment.owned_params
+                or opt.post_update_fn is not None):
+            return []
+        if dist.get_world_size(assignment.shard_pgs[0]) != 2:
+            return []
+        params = assignment.owned_params
+        if not all(tuple(param.shape) in (_HMC_W13_SHAPE, _HMC_W2_SHAPE) and param.dtype == torch.float32
+                   and opt._equal_shard_axis(param, 2) == 1 for param in params):
+            return []
+        if not _supports_hmc_muon(self._runtime_local_tensor(params[0]).device):
+            return []
+        if not any(param.numel() // 2 >= self.config.min_numel for param in params):
+            return []
+        batches = list(opt._iter_shard_batches(((group_index, assignment),)))
+        return batches if len(batches) > 1 else []
 
     def _ensure_momentum_state(self, param: torch.nn.Parameter) -> None:
         """Create the host-resident momentum slot for one parameter.
@@ -545,6 +586,10 @@ class MuonSwapAdapter(StateSwapAdapter):
         pipeline = _MuonCrossPartitionPipeline(
             self,
             step_context["broadcaster"],
+            coalesce_dense=(
+                self.optimizer.distributed_dense_coalesce and not windows
+                and any(unit.shard_batch is not None for batch in batch_lists for unit in batch)
+            ),
         )
         if windows or self.optimizer.local_expert_fused_ns:
             pipeline.early_offload = self.optimizer.distributed_early_offload
@@ -857,7 +902,10 @@ class MuonSwapAdapter(StateSwapAdapter):
             assignment = unit.hsdp_assign
             if assignment is None:
                 raise RuntimeError("Muon swap shard pipeline unit is missing its group assignment.")
-            yield from self.optimizer._iter_shard_batches(((unit.group_index, assignment),))
+            if unit.shard_batch is not None:
+                yield unit.shard_batch
+            else:
+                yield from self.optimizer._iter_shard_batches(((unit.group_index, assignment),))
 
     def _drain_local_batches(self, local_batches: Dict[Any, Any]) -> None:
         """Run local work left after the shard communication windows."""
@@ -900,6 +948,11 @@ class MuonSwapAdapter(StateSwapAdapter):
 
     def _run_unit(self, unit: MuonSwapUnit, broadcaster: AsyncReplicateBroadcaster, release_state=None) -> None:
         """Run one atomic update unit with the matching Muon method."""
+        if unit.shard_batch is not None:
+            self.optimizer._process_shard_pipeline(
+                iter((unit.shard_batch,)), unit.logical_device, broadcaster, {}, {},
+            )
+            return
         kind = unit.kind
         if kind not in (_NO_COMM, _HSDP):
             raise ValueError(f"Unknown Muon swap unit kind {kind!r}.")

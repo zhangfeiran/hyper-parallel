@@ -388,6 +388,34 @@ class TestMuonSwapAdapter(unittest.TestCase):
         # the empty unit still owns the assignment's broadcast flush
         self.assertTrue(units[0].flushes_broadcast)
 
+    def test_packed_edp2_splits_residency_at_native_batch_boundaries(self):
+        """Keep the full collective plan while staging only active state per expert batch."""
+        params = [torch.nn.Parameter(torch.ones(4, 4)) for _ in range(4)]
+        opt = _muon(
+            params, compute_backend="distributed_mega_muon", distributed_resident_overlap=True,
+            distributed_split_expert_swap=True, distributed_early_offload=True,
+        )
+        wrapped = swap_muon(opt, _swap_config(swap_times=16, packed_swap=True))
+        assignment = _make_assignment(params, is_shard=True)
+        assignment.replicate_sizes = ()
+        assignment.shard_pgs = (mock.sentinel.expert_shard_group,)
+        _install_schedule(opt, assignments=[assignment])
+        for param in params[:3]:
+            param.grad = torch.ones_like(param)
+        native = [_ShardBatch(0, assignment, params[:2], False), _ShardBatch(0, assignment, params[2:], True)]
+        path = "hyper_parallel.core.optimizer.swap_muon"
+        with mock.patch(f"{path}._HMC_W13_SHAPE", (4, 4)), \
+                mock.patch(f"{path}.dist.get_world_size", return_value=2), \
+                mock.patch(f"{path}._supports_hmc_muon", return_value=True), \
+                mock.patch.object(opt, "_equal_shard_axis", return_value=1), \
+                mock.patch.object(opt, "_iter_shard_batches", return_value=iter(native)) as planner:
+            units = wrapped.adapter.prepare_step()["units"]
+            self.assertEqual(list(wrapped.adapter._iter_shard_batches(units)), native)
+        planner.assert_called_once()
+        self.assertEqual([unit.params for unit in units], [params[:2], params[2:3]])
+        self.assertEqual([len(unit.slots) for unit in units], [2, 1])
+        self.assertNotIn(params[-1], opt.state)
+
     def test_unsharded_assignment_uses_the_inner_ns_batch_boundaries(self):
         """An unsharded assignment splits into the same batches NS would use."""
         params = [torch.nn.Parameter(torch.ones(8, 8)) for _ in range(3)]
