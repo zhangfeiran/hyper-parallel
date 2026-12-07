@@ -595,16 +595,29 @@ class MuonSwapAdapter(StateSwapAdapter):
         if windows or self.optimizer.local_expert_fused_ns:
             pipeline.early_offload = self.optimizer.distributed_early_offload
         resident = _ResidentDenseMuon(pipeline, batch_lists, windows) if windows else None
+        reuse = ()
+        if getattr(self.optimizer, "distributed_precompute_ready", False) and self.runtime.packed_enabled:
+            transfer = [index for index, batch in enumerate(batch_lists)
+                        if any(slot.swappable for unit in batch for slot in unit.slots)]
+            reuse = transfer[2:]
+
+        def before_wait(index):
+            if index in reuse:
+                pipeline.precompute_ready()
+            if resident is not None:
+                resident.run_window(index)
+
         try:
-            if resident is None:
+            if resident is None and not reuse:
                 self.runtime.run_delayed_pipeline(
                     batch_lists, step_context, pipeline.consume_batch, pipeline.finish,
                     split_copies=self.optimizer.distributed_split_swap_copies,
                 )
             else:
+                consume = pipeline.consume_batch if resident is None else resident.consume_batch
                 self.runtime.run_delayed_packed_pipeline(
-                    batch_lists, step_context, resident.consume_batch, pipeline.finish,
-                    before_prefetch_wait=resident.run_window,
+                    batch_lists, step_context, consume, pipeline.finish,
+                    before_prefetch_wait=before_wait,
                     split_copies=self.optimizer.distributed_split_swap_copies,
                 )
         except Exception:
@@ -1084,6 +1097,13 @@ class _MuonCrossPartitionPipeline:
         self._pending = None
         self._buffers = None
         self._devices = set()
+
+    def precompute_ready(self) -> None:
+        """Advance gathered HMC owner work before waiting for the next packed state."""
+        if self._distributed is not None:
+            compute = getattr(self._distributed.engine, "precompute_ready", None)
+            if compute is not None:
+                compute()
 
     def consume_batch(
             self,

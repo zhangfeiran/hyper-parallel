@@ -319,6 +319,7 @@ _MUON_ADVANCED_DEFAULTS: Dict[str, Any] = {
     "distributed_strided_owner_return": False,
     "distributed_direct_momentum": False,
     "distributed_expert_drain": False,
+    "distributed_precompute_ready": False,
 }
 
 
@@ -352,6 +353,7 @@ class _MuonAdvancedOptions:
     distributed_strided_owner_return: bool
     distributed_direct_momentum: bool
     distributed_expert_drain: bool
+    distributed_precompute_ready: bool
 
 
 def _resolve_muon_advanced_options(options: Dict[str, Any]) -> _MuonAdvancedOptions:
@@ -592,6 +594,8 @@ class Muon(BaseDistributedOptimizer):
                 contiguous expert dispatch buffers with a compatible HMC owner pipeline.
             distributed_expert_drain: Complete ready expert returns before the second-to-last
                 W13 prefetch wait in the split A3 packed schedule.
+            distributed_precompute_ready: Run gathered paired-owner NS before packed arena
+                reuse waits. Requires paired exchange and separate packed copy streams.
             distributed_paired_exchange: Combine peer dispatch and return for supported two-rank
                 contiguous expert shard plans. Requires a matching HyperMulticore build.
             distributed_owner_policy: "size" uses the original size-based owner assignment.
@@ -656,6 +660,7 @@ class Muon(BaseDistributedOptimizer):
                                    ("distributed_owner_return_same_stream", "distributed_owner_epilogue"),
                                    ("distributed_strided_owner_return", "distributed_owner_return_same_stream"),
                                    ("distributed_expert_drain", "distributed_split_swap_copies"),
+                                   ("distributed_precompute_ready", "distributed_split_swap_copies"),
                                    ("distributed_w13_wave_overlap", "distributed_owner_epilogue")):
             value = getattr(advanced, option)
             if not isinstance(value, bool):
@@ -665,6 +670,8 @@ class Muon(BaseDistributedOptimizer):
             setattr(self, option, value)
         if self.distributed_owner_return_same_stream and not self.distributed_paired_exchange:
             raise ValueError("distributed_owner_return_same_stream requires distributed_paired_exchange")
+        if self.distributed_precompute_ready and not self.distributed_paired_exchange:
+            raise ValueError("distributed_precompute_ready requires distributed_paired_exchange")
         if self.distributed_expert_drain and not self.distributed_split_expert_swap:
             raise ValueError("distributed_expert_drain requires distributed_split_expert_swap")
         if advanced.distributed_owner_policy not in ("size", "balanced"):

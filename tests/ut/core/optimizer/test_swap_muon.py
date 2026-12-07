@@ -466,6 +466,34 @@ class TestMuonSwapAdapter(unittest.TestCase):
                 mock.patch.object(opt, "_equal_shard_axis", return_value=1):
             self.assertEqual(adapter._resident_dense_window_plan(batches), {0: (6,), 2: (7,), 4: (8,)})
 
+    def test_precompute_ready_before_first_arena_reuse(self):
+        """Advance ready paired work only at a staging reuse wait."""
+        param = torch.nn.Parameter(torch.ones(4, 4))
+        opt = _muon(
+            [param], compute_backend="distributed_mega_muon", distributed_resident_overlap=True,
+            distributed_split_swap_copies=True, distributed_paired_exchange=True,
+            distributed_precompute_ready=True,
+        )
+        adapter, runtime = _adapter(opt, packed_swap=True)
+        batches = [
+            [MuonSwapUnit([param], [SimpleNamespace(swappable=swappable)], (0, "hsdp", index, 0), 64)]
+            for index, swappable in enumerate((False, True, True, False, True, True))
+        ]
+        order = []
+
+        def run_packed(batches, _context, _consume, _finish, *, before_prefetch_wait, split_copies):
+            self.assertTrue(split_copies)
+            for index in range(len(batches)):
+                before_prefetch_wait(index)
+                order.append(f"consume {index}")
+
+        with mock.patch.object(adapter, "_supports_cross_partition_pipeline", return_value=True), \
+                mock.patch.object(runtime, "run_delayed_packed_pipeline", side_effect=run_packed), \
+                mock.patch.object(_MuonCrossPartitionPipeline, "precompute_ready", side_effect=lambda: order.append("NS")):
+            adapter.run_pipeline(batches, {"broadcaster": mock.Mock()})
+
+        self.assertEqual(order, ["consume 0", "consume 1", "consume 2", "consume 3", "NS", "consume 4", "NS", "consume 5"])
+
     def test_unsharded_assignment_uses_the_inner_ns_batch_boundaries(self):
         """An unsharded assignment splits into the same batches NS would use."""
         params = [torch.nn.Parameter(torch.ones(8, 8)) for _ in range(3)]
