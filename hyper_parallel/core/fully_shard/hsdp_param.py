@@ -743,22 +743,11 @@ class HSDPParamV2:
             )
 
         if gathered is not None:
-            packed_shape = list(self.sharded_size)
-            packed_shape[0] *= self.shard_world_size
-            chunks = torch.chunk(
-                gathered.view(packed_shape),
-                self.shard_world_size,
-                dim=0,
-            )
             # pylint: disable=W0212
             with torch.autograd._unsafe_preserve_version_counter(
                 self.unsharded_param_buffers[0]
             ):
-                torch.cat(
-                    chunks,
-                    dim=self.hsdp_placement.dim,
-                    out=self.unsharded_param_buffers[0].view(self._orig_size),
-                )
+                self._copy_nonleading_all_gather(gathered, self.unsharded_param_buffers[0])
             gathered.untyped_storage().resize_(0)
             self.allgather_comm_ctx.allgather_output = None
 
@@ -784,6 +773,13 @@ class HSDPParamV2:
             unsharded_param,
             requires_grad=self.sharded_param.requires_grad,
         )
+
+    def _copy_nonleading_all_gather(self, gathered: torch.Tensor, output: torch.Tensor) -> None:
+        """Write rank-major gather output into the stable parameter buffer."""
+        packed_shape = list(self.sharded_size)
+        packed_shape[0] *= self.shard_world_size
+        chunks = torch.chunk(gathered.view(packed_shape), self.shard_world_size, dim=0)
+        torch.cat(chunks, dim=self.hsdp_placement.dim, out=output.view(self._orig_size))
 
     def to_sharded(self) -> None:
         """Install the sharded parameter on managed modules and update state."""
