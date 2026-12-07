@@ -728,16 +728,25 @@ class HSDPParamV2:
 
     def init_unsharded_param(self) -> None:
         """Initialize the stable unsharded parameter from its final output storage."""
+        gathered = self.allgather_comm_ctx.allgather_output
+        if gathered is not None:
+            # A non-leading shard needs a reordered destination only after the
+            # collective completes. Keep it out of the prefetch live set.
+            self.init_unsharded_param_buffers(
+                [gathered.numel() // self.shard_world_size], [gathered.dtype],
+                self.shard_world_size, self.device,
+            )
+            self.alloc_unsharded_param_buffers()
         if len(self.unsharded_param_buffers) != 1:
             raise AssertionError(
                 f"Expected 1 unsharded_param_buffer, got {len(self.unsharded_param_buffers)}"
             )
 
-        if self.allgather_comm_ctx.allgather_output is not None:
+        if gathered is not None:
             packed_shape = list(self.sharded_size)
             packed_shape[0] *= self.shard_world_size
             chunks = torch.chunk(
-                self.allgather_comm_ctx.allgather_output.view(packed_shape),
+                gathered.view(packed_shape),
                 self.shard_world_size,
                 dim=0,
             )
@@ -750,7 +759,7 @@ class HSDPParamV2:
                     dim=self.hsdp_placement.dim,
                     out=self.unsharded_param_buffers[0].view(self._orig_size),
                 )
-            self.allgather_comm_ctx.allgather_output.untyped_storage().resize_(0)
+            gathered.untyped_storage().resize_(0)
             self.allgather_comm_ctx.allgather_output = None
 
         if hasattr(self, "_unsharded_param"):
@@ -1085,34 +1094,23 @@ class HSDPParamV2:
             self.allgather_comm_ctx.allgather_handle = None
             return
 
-        self.init_unsharded_param_buffers(
-            all_gather_input_numels=[all_gather_input.numel()],
-            all_gather_input_dtypes=[all_gather_input.dtype],
-            world_size=self.shard_world_size,
-            device=self.device,
-        )
-        self.alloc_unsharded_param_buffers()
-
-        self.allgather_comm_ctx.allgather_output = self.unsharded_param_buffers[0]
-        if self.hsdp_placement.dim != 0:
-            # Non-dim-0 sharding uses an extra all-gather buffer before
-            # restoring the original dimension with chunk + cat.
-            self.allgather_comm_ctx.allgather_output = torch.empty_like(
-                self.unsharded_param_buffers[0]
+        local_numel = all_gather_input.numel()
+        if self.hsdp_placement.dim == 0:
+            self.init_unsharded_param_buffers(
+                [local_numel], [all_gather_input.dtype], self.shard_world_size, self.device,
             )
-        # pylint: disable=W0212
-        with torch.autograd._unsafe_preserve_version_counter(
-            self.allgather_comm_ctx.allgather_output
-        ):
-            self.allgather_comm_ctx.allgather_handle = dist.all_gather_into_tensor(
-                self.allgather_comm_ctx.allgather_output,
-                all_gather_input,
-                group=self.mesh_info.shard_process_group,
-                async_op=async_op,
-            )
-
-        if self.allgather_comm_ctx.allgather_output is self.unsharded_param_buffers[0]:
+            self.alloc_unsharded_param_buffers()
+            output = self.unsharded_param_buffers[0]
             self.allgather_comm_ctx.allgather_output = None
+        else:
+            output = all_gather_input.new_empty(local_numel * self.shard_world_size)
+            self.allgather_comm_ctx.allgather_output = output
+
+        # pylint: disable=W0212
+        with torch.autograd._unsafe_preserve_version_counter(output):
+            self.allgather_comm_ctx.allgather_handle = dist.all_gather_into_tensor(
+                output, all_gather_input, group=self.mesh_info.shard_process_group, async_op=async_op,
+            )
 
 
     def unshard(self, async_op: bool = False) -> None:

@@ -447,6 +447,57 @@ class TestHSDPParamV2(unittest.TestCase):
             mock_all_gather.assert_called_once()
             self.assertIs(param_v2.allgather_comm_ctx.allgather_handle, mock_handle)
 
+    def test_shard1_prefetch_allocates_reordered_storage_only_after_wait(self):
+        """Shard(1) prefetch keeps only the collective buffer until the weight is consumed."""
+        param = object.__new__(HSDPParamV2)
+        param.hsdp_placement = Shard(1)
+        param.shard_world_size = 2
+        param.mesh_info = self.mesh_info
+        param.device = self.device
+        param.sharded_state = ShardedState.SHARDED
+        param.unsharded_param_buffers = []
+        param.allgather_comm_ctx = SimpleNamespace(allgather_handle=None, allgather_output=None)
+        param.offload_to_cpu = False
+        param.param_dtype = torch.float32
+        param.source_shard_info = None
+        full = torch.arange(24, dtype=torch.float32).reshape(2, 6, 2)
+        shard = full.chunk(2, dim=1)[0].contiguous()
+        param._sharded_param_data = shard.flatten()
+        param.sharded_size = shard.size()
+        param.sharded_param = torch.nn.Parameter(shard)
+        param._orig_size = full.size()
+        param._contiguous_orig_stride = full.stride()
+
+        def assert_no_destination():
+            self.assertTrue(not param.unsharded_param_buffers or
+                            param.unsharded_param_buffers[0].untyped_storage().size() == 0)
+
+        stable = None
+        handle = MagicMock()
+        handle.wait.side_effect = assert_no_destination
+
+        def all_gather(output, _input, *, group, async_op):
+            del group
+            self.assertTrue(async_op)
+            rank_major = torch.cat(current.chunk(2, dim=1), dim=0).view(-1)
+            output.copy_(rank_major)
+            return handle
+
+        with patch("hyper_parallel.core.fully_shard.hsdp_param.dist.all_gather_into_tensor",
+                   side_effect=all_gather), patch.object(param, "to_unsharded"):
+            for current in (full, full + 1):
+                param.unshard(async_op=True)
+                assert_no_destination()
+                self.assertIsNotNone(param.allgather_comm_ctx.allgather_output)
+                param.wait_for_unshard()
+                self.assertIsNone(param.allgather_comm_ctx.allgather_output)
+                torch.testing.assert_close(param.unsharded_param, current, rtol=0, atol=0)
+                if stable is not None:
+                    self.assertIs(param.unsharded_param, stable)
+                stable = param.unsharded_param
+                param.free_unsharded_param()
+        self.assertEqual(handle.wait.call_count, 2)
+
     def test_copy_without_bumping_version_uses_unsafe_preserve(self):
         """No-comm all-gather copies should preserve tensor version counters."""
         dst = MagicMock()
