@@ -1175,6 +1175,24 @@ class HSDPParamV2:
         chunks = torch.chunk(self._grad, self.shard_world_size, dim=shard_dim)
         self._grad = torch.cat(chunks, dim=0).contiguous().view(-1)
 
+    _dedicated_reduce_scatter_group: Optional[dist.ProcessGroup] = None
+
+    @property
+    def reduce_scatter_process_group(self) -> Optional[dist.ProcessGroup]:
+        """Return the communicator used to reduce this parameter's gradient."""
+        if self._dedicated_reduce_scatter_group is not None:
+            return self._dedicated_reduce_scatter_group
+        if isinstance(self.mesh_info, FSDPMeshInfo):
+            return self.mesh_info.shard_process_group
+        return None
+
+    def set_reduce_scatter_process_group(self, group: dist.ProcessGroup) -> None:
+        """Bind an equivalent communicator before the first backward pass."""
+        source = self.mesh_info.shard_process_group if isinstance(self.mesh_info, FSDPMeshInfo) else None
+        if source is None or dist.get_process_group_ranks(source) != dist.get_process_group_ranks(group):
+            raise ValueError("ReduceScatter group must preserve the shard ranks and their order")
+        self._dedicated_reduce_scatter_group = group
+
     def reduce_scatter_grad(
         self,
         async_op: bool = True,
@@ -1219,7 +1237,7 @@ class HSDPParamV2:
             self._grad = self._grad.contiguous().view(-1)
         apply_gradient_scaling_factor(self._grad, self.gradient_scaling_factor)
 
-        shard_process_group = self.mesh_info.shard_process_group if isinstance(self.mesh_info, FSDPMeshInfo) else None
+        shard_process_group = self.reduce_scatter_process_group
         if shard_process_group is None or self.shard_world_size <= 1:
             if output_buffer is not None:
                 output_buffer.copy_(self._grad)

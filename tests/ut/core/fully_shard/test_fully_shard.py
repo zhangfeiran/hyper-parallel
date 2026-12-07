@@ -655,6 +655,21 @@ class TestHSDPParamV2(unittest.TestCase):
 
         self.assertIs(param_v2.unsharded_grad_data, grad)
 
+    def test_dedicated_reduce_scatter_preserves_shard_rank_order(self):
+        """Bind only a communicator with the original rank layout."""
+        param_v2 = object.__new__(HSDPParamV2)
+        param_v2.mesh_info = MagicMock(spec=FSDPMeshInfo)
+        base, same_ranks, reversed_ranks = MagicMock(), MagicMock(), MagicMock()
+        param_v2.mesh_info.shard_process_group = base
+        ranks = {base: [0, 3], same_ranks: [0, 3], reversed_ranks: [3, 0]}
+        self.assertIs(param_v2.reduce_scatter_process_group, base)
+        with patch("hyper_parallel.core.fully_shard.hsdp_param.dist.get_process_group_ranks", side_effect=ranks.__getitem__):
+            with self.assertRaisesRegex(ValueError, "shard ranks"):
+                param_v2.set_reduce_scatter_process_group(reversed_ranks)
+            param_v2.set_reduce_scatter_process_group(same_ranks)
+        self.assertIs(param_v2.reduce_scatter_process_group, same_ranks)
+        self.assertIs(param_v2.mesh_info.shard_process_group, base)
+
     @patch("hyper_parallel.core.fully_shard.hsdp_param.dist.reduce_scatter_tensor")
     def test_reduce_scatter_grad_supports_non_dim0_fully_shard_placement(self, mock_reduce_scatter):
         """Verify reduce_scatter_grad packs non-dim0 FSDP gradients via chunk-cat."""

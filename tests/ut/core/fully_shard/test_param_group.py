@@ -107,6 +107,9 @@ def _fake_param(
         if isinstance(hsdp_param.mesh_info, FSDPMeshInfo)
         else 1
     )
+    hsdp_param.reduce_scatter_process_group = (
+        hsdp_param.mesh_info.shard_process_group if isinstance(hsdp_param.mesh_info, FSDPMeshInfo) else None
+    )
     hsdp_param.replicate_world_size = hsdp_param.mesh_info.replicate_mesh_size
     hsdp_param.all_gather_inputs = [communication_tensor]
     hsdp_param.orig_dtype = dtype

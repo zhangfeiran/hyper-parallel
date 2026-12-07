@@ -636,11 +636,7 @@ class HSDPParamGroup:
                 unsharded_grad = hsdp_param.unsharded_grad_data
             else:
                 continue
-            shard_group = (
-                hsdp_param.mesh_info.shard_process_group
-                if isinstance(hsdp_param.mesh_info, FSDPMeshInfo)
-                else None
-            )
+            shard_group = hsdp_param.reduce_scatter_process_group
             reduce_dtype = hsdp_param.reduce_comm_dtype(unsharded_grad)
             bucket_key = (id(shard_group), reduce_dtype)
             if bucket_key not in params_by_bucket:
