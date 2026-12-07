@@ -16,6 +16,7 @@
 """Shard function of muon."""
 
 __all__ = [
+    "balance_shard_compute_owners",
     "build_param_shard_metadata_for_group",
     "build_pad_ns_inputs",
     "chunk_update_by_layout",
@@ -34,13 +35,64 @@ import torch
 import torch.distributed as dist
 
 from hyper_parallel.core.optimizer.dtensor_compat import to_local_if_dtensor
-from hyper_parallel.core.utils import communication
 from hyper_parallel.core.optimizer.sharding_category import (
     HSDPCommGroup,
     ParamLayoutSpec,
     ParamShardMeta,
     ParamShardStageMeta,
 )
+
+
+def balance_shard_compute_owners(
+        shapes: Sequence[Tuple[int, ...]],
+        matrix_shapes: Sequence[Tuple[int, int]],
+        owners: Sequence[int],
+        size: int,
+) -> List[int]:
+    """Balance a batch's NS work without coalescing its existing NS calls.
+
+    Each old owner and matrix shape is an indivisible task. Moving a whole
+    task keeps the input order and the batch size seen by Newton-Schulz. Limit
+    each destination's BF16 payload to the largest original owner's payload.
+    """
+    tasks = {}
+    original_work, original_elements = [0] * size, [0] * size
+    for index, (shape, matrix_shape, owner) in enumerate(zip(shapes, matrix_shapes, owners)):
+        indices, work, elements = tasks.get((owner, matrix_shape), ([], 0, 0))
+        short, long = sorted(matrix_shape)
+        count = math.prod(shape)
+        # Two short-by-long products and one square of the short side dominate the iteration.
+        cost = count * short * (2 * long + short) // long
+        indices.append(index)
+        tasks[owner, matrix_shape] = (indices, work + cost, elements + count)
+        original_work[owner] += cost
+        original_elements[owner] += count
+
+    capacity, longest = max(original_elements), max(original_work)
+    lower_bound = max(max(task[1] for task in tasks.values()), (sum(original_work) + size - 1) // size)
+    if longest == lower_bound and capacity == max(task[2] for task in tasks.values()):
+        return list(owners)
+
+    work_by_rank, elements_by_rank = [0] * size, [0] * size
+    assigned_shapes = [set() for _ in range(size)]
+    by_cost = sorted(tasks.items(), key=lambda item: (-item[1][1], -item[1][2], item[1][0][0]))
+    result = list(owners)
+    for (previous_owner, matrix_shape), (indices, work, elements) in by_cost:
+        eligible = (i for i in range(size)
+                    if elements_by_rank[i] + elements <= capacity and matrix_shape not in assigned_shapes[i])
+        owner = min(eligible, key=lambda i: (work_by_rank[i], elements_by_rank[i], i != previous_owner, i),
+                    default=None)
+        if owner is None:
+            return list(owners)
+        for index in indices:
+            result[index] = owner
+        work_by_rank[owner] += work
+        elements_by_rank[owner] += elements
+        assigned_shapes[owner].add(matrix_shape)
+
+    if (max(work_by_rank), max(elements_by_rank)) < (longest, capacity):
+        return result
+    return list(owners)
 
 logger = logging.getLogger(__name__)
 
@@ -137,13 +189,11 @@ def _comm_device_for_group(
 
     With CPU offload the parameter locals live on host while the shard group
     is an accelerator backend (HCCL/NCCL) with no CPU path; the metadata
-    gather must then run on the accelerator. Under logical simulation the
-    group is a fake backend and the simulated accelerator plays that role, so
-    the staging allocations land where a real run puts them.
+    gather must then run on the accelerator.
     """
     if device.type != "cpu" or shard_pg is None:
         return device
-    device_type = communication.comm_device_type(dist.get_backend(shard_pg))
+    device_type = {"hccl": "npu", "nccl": "cuda"}.get(dist.get_backend(shard_pg))
     if device_type is None:
         return device
     return torch.device(device_type, torch.get_device_module(device_type).current_device())
@@ -330,6 +380,86 @@ def get_or_alloc_buffer(
     if cache is not None:
         cache[key] = buf
     return buf
+
+
+@dataclass(frozen=True)
+class DenseShardReturn:
+    """Hold both collective buffers until the caller joins the work on its compute stream."""
+
+    send: torch.Tensor
+    received: torch.Tensor
+    offsets: Tuple[Tuple[int, int], ...]
+
+    def local_updates(self) -> List[torch.Tensor]:
+        """Return the BF16 update slices in the original parameter order."""
+        return [self.received.narrow(0, offset, size) for offset, size in self.offsets]
+
+
+@dataclass(frozen=True)
+class DenseShardReturnPlan:
+    """Sizes for one all-to-all of evenly row-sharded Muon updates."""
+
+    owned_indices: Tuple[int, ...]
+    receive_sizes: Tuple[int, ...]
+    send_size: int
+    offsets: Tuple[Tuple[int, int], ...]
+
+    @classmethod
+    def from_batch(
+            cls, params: Sequence[torch.nn.Parameter], coords: Dict[torch.nn.Parameter, Tuple[int, ...]],
+            metadata: Dict[torch.nn.Parameter, ParamShardMeta], shard_size: int, shard_rank: int,
+    ) -> Optional["DenseShardReturnPlan"]:
+        """Return a plan when every matrix consists of equal contiguous row shards."""
+        if not params:
+            return None
+        by_owner = [[] for _ in range(shard_size)]
+        for index, p in enumerate(params):
+            meta = metadata.get(p)
+            if p.numel() == 0 or meta is None or len(meta.stage_metas) != 1 or len(coords[p]) != 1:
+                return None
+            stage = meta.stage_metas[0]
+            if (stage.shard_size != shard_size or stage.tensor_dim != 0
+                    or len(stage.split_sizes) != shard_size or len(set(stage.split_sizes)) != 1
+                    or stage.split_sizes[0] <= 0
+                    or sum(stage.split_sizes) != p.shape[0]):
+                return None
+            by_owner[coords[p][0]].append((index, p.numel() // shard_size))
+
+        receive_sizes = []
+        offsets = [(0, 0)] * len(params)
+        total = 0
+        for entries in by_owner:
+            size = 0
+            for index, count in entries:
+                offsets[index] = (total + size, count)
+                size += count
+            # Use a small placeholder for empty owners so every HCCL peer participates.
+            receive_sizes.append(size or 256)
+            total += receive_sizes[-1]
+        return cls(tuple(index for index, _ in by_owner[shard_rank]), tuple(receive_sizes),
+                   receive_sizes[shard_rank], tuple(offsets))
+
+    def launch(
+            self, params: Sequence[torch.nn.Parameter], updates: Dict[torch.nn.Parameter, torch.Tensor],
+            pg: dist.ProcessGroup, device: torch.device, cache: Optional[Dict],
+    ) -> Tuple[DenseShardReturn, dist.Work]:
+        """Pack by destination and submit one BF16 all-to-all on the shard group."""
+        shard_size = len(self.receive_sizes)
+        send = get_or_alloc_buffer(cache, ("return_send", device), self.send_size * shard_size,
+                                   torch.bfloat16, device)[:self.send_size * shard_size]
+        pieces = [updates[params[i]].reshape(shard_size, -1) for i in self.owned_indices]
+        if len(pieces) == 1:
+            # The next gather can reuse the NS owner workspace before this collective retires.
+            send.copy_(pieces[0].reshape(-1))
+        elif pieces:
+            torch.cat(pieces, dim=1, out=send.view(shard_size, self.send_size))
+        else:
+            send.zero_()
+        count = sum(self.receive_sizes)
+        received = get_or_alloc_buffer(cache, ("return_recv", device), count, torch.bfloat16, device)[:count]
+        work = dist.all_to_all_single(received, send, list(self.receive_sizes),
+                                      [self.send_size] * shard_size, group=pg, async_op=True)
+        return DenseShardReturn(send, received, self.offsets), work
 
 
 def _early_return_tensors(
